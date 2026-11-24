@@ -73,10 +73,11 @@ from src.server.logs import (LOG_DATE_FORMAT, RequestTrace, bind_trace, configur
 configure_logging()
 logger = logging.getLogger("skintokens.serve")
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from src.rig_package.glb_io.limits import InputLimitConfigError, InputLimits
 from src.server import config
 from src.server.config import GenParams, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, SUPPORTED_EXT
 from src.server.pool import WorkerPool
@@ -215,6 +216,8 @@ def _client_error_message(exc: BaseException, request_id: str) -> str:
     """What a client is told about a failure: the message of an invalid request
     or input (``ValueError``, including parameter validation), else only the
     error type; details of internal errors stay in the server log."""
+    if isinstance(exc, InputLimitConfigError):
+        return f"input limits are unavailable; request {request_id}"
     if isinstance(exc, ValueError):
         return str(exc)
     return f"internal error ({type(exc).__name__}); request {request_id}"
@@ -414,7 +417,7 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(pool.close(), cpu_pool.close())
 
 
-app = FastAPI(title="SkinTokens / TokenRig Inference Server", version="1.0",
+app = FastAPI(title="TokenRig Inference Server", version="1.0",
               lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
@@ -443,6 +446,28 @@ async def health():
         "cpu_pool": cpu_pool,
         "queue_depth": pool["queued"] + cpu_pool["queued"],
         "output_formats": list(config.OUTPUT_FORMATS),
+    }
+
+
+@app.get("/limits")
+async def limits() -> dict[str, int]:
+    """Report the limits clients need before submitting a generation request."""
+    try:
+        geometry = InputLimits.from_env()
+    except InputLimitConfigError as exc:
+        logger.error("Invalid input limit configuration: %s", exc)
+        raise HTTPException(status_code=500, detail="input limits are unavailable") from exc
+    return {
+        "MAX_UPLOAD_MB": MAX_UPLOAD_MB,
+        "INPUT_MAX_NODES": geometry.max_nodes,
+        "INPUT_MAX_VERTICES": geometry.max_vertices,
+        "INPUT_MAX_FACES": geometry.max_faces,
+        "INPUT_MAX_MESH_INSTANCES": geometry.max_mesh_instances,
+        "INPUT_MAX_PRIMITIVES": geometry.max_primitives,
+        "MAX_NUM_SAMPLES": config.MAX_NUM_SAMPLES,
+        "HEADER_TIMEOUT_SEC": config.HEADER_TIMEOUT_SEC,
+        "UPLOAD_TIMEOUT_SEC": config.UPLOAD_TIMEOUT_SEC,
+        "MAX_QUEUE": config.MAX_QUEUE,
     }
 
 

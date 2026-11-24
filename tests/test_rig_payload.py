@@ -131,6 +131,9 @@ def _payload(tmp_path, **kwargs):
 
 def test_decoded_payload_carries_the_rig(tmp_path):
     path, payload = _payload(tmp_path)
+    assert payload[:4] == b"TRRG"
+    header, _ = _split(payload)
+    assert header["format"] == "tokenrig"
     decoded = decode_rig_payload(payload)
     assert decoded.vertex_count == 14
     assert decoded.rig.joint_names == ("joint_0", "joint_1", "joint_2")
@@ -175,7 +178,9 @@ def _bomb(header):
 @pytest.mark.parametrize("mutate, match", [
     (lambda p: p[:-8], "length"),
     (lambda p: b"glTF" + p[4:], "bad magic"),
+    (lambda p: b"SKRG" + p[4:], "bad magic"),
     (lambda p: _join(*_split(p), version=2), "unsupported version"),
+    (lambda p: _tampered(p, lambda h: h.__setitem__("format", "skintokens-rig")), "format"),
     (lambda p: _tampered(p, lambda h: h["parents"].__setitem__(1, 7)), "parents"),
     (lambda p: _tampered(p, lambda h: h.__setitem__("vertex_count", 15)), "byte_length"),
     (lambda p: _tampered(p, lambda h: h["joint_names"].pop()), "parents"),

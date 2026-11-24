@@ -11,7 +11,7 @@ the loaded scene instead (``clients/threejs/skintokens-rig.js``).
 
 Format (version 1, little-endian), the chunk layout of GLB::
 
-    magic   b"SKRG"
+    magic   b"TRRG"
     u32     version (1)
     u32     total length in bytes
     chunk   u32 length, u32 type 0x4E4F534A ("JSON"), UTF-8 JSON padded with spaces
@@ -20,7 +20,7 @@ Format (version 1, little-endian), the chunk layout of GLB::
 
 The JSON::
 
-    {"format": "skintokens-rig", "version": 1,
+    {"format": "tokenrig", "version": 1,
      "armature_name": str, "joint_names": [J str], "parents": [J int, -1 for roots],
      "joint_heads": [J [x, y, z]],     # bind pose, glTF world space (Y-up), before
      "ground_offset": [x, y, z],       # this shift of meshes and joints together
@@ -55,9 +55,9 @@ import numpy as np
 from .document import CHUNK_BIN, CHUNK_JSON, GLB_MAGIC, malformed_as_value_error
 from .scene import MAX_INFLUENCES, Scene, SkinnedRig, load_scene, write_skinned_glb
 
-MAGIC = b'SKRG'
+MAGIC = b'TRRG'
 VERSION = 1
-FORMAT = 'skintokens-rig'
+FORMAT = 'tokenrig'
 # Bound on a payload's decompressed arrays, whatever it declares.
 MAX_BIN_BYTES = 1 << 31
 

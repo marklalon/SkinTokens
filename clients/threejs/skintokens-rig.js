@@ -1,4 +1,4 @@
-// SkinTokens rig payloads for three.js: attach the rig the server sends to the
+// TokenRig payloads for three.js: attach the rig the server sends to the
 // scene GLTFLoader loaded from the file that was uploaded.
 //
 //   import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
@@ -19,8 +19,9 @@
 
 import { Bone, BufferAttribute, Group, Matrix4, Skeleton, SkinnedMesh } from 'three';
 
-const MAGIC = 0x47524b53; // "SKRG", little-endian
+const MAGIC = 0x47525254; // "TRRG", little-endian
 const VERSION = 1;
+const FORMAT = 'tokenrig';
 const CHUNK_JSON = 0x4e4f534a;
 const CHUNK_BIN = 0x004e4942;
 
@@ -63,7 +64,7 @@ export async function decodeRigPayload(data) {
   const jsonLength = view.getUint32(12, true);
   if (view.getUint32(16, true) !== CHUNK_JSON || 20 + jsonLength + 8 > bytes.byteLength) fail('bad JSON chunk');
   const header = JSON.parse(new TextDecoder().decode(bytes.subarray(20, 20 + jsonLength)));
-  if (header.format !== 'skintokens-rig') fail('format is not "skintokens-rig"');
+  if (header.format !== FORMAT) fail(`format is not "${FORMAT}"`);
 
   const binStart = 20 + jsonLength;
   const binLength = view.getUint32(binStart, true);

@@ -542,7 +542,7 @@ def _write_skinned_glb(scene, filepath, rig: SkinnedRig):
     integer_weights = rig.normalized_weights
     armature_name = rig.armature_name
 
-    builder = Builder()
+    builder = Builder(generator='TokenRig')
     data, nodes = builder.data, builder.data['nodes']
 
     # Armature wrapper + joints: joint j is node 1 + j.

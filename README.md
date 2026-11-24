@@ -109,7 +109,7 @@ The upstream [Hugging Face Space](https://huggingface.co/spaces/VAST-AI/SkinToke
 python serve.py
 ```
 
-The server listens on port 8087 by default. `GET /health` reports readiness and supported output formats and allows cross-origin browser reads (CORS, without credentials); `WS /ws/generate` accepts generation requests. There is no browser UI or REST generation endpoint. After the model finishes loading, run the client in another terminal:
+The server listens on port 8087 by default. `GET /health` reports readiness and supported output formats, and `GET /limits` reports the configured request limits. Both support cross-origin browser reads without credentials. `WS /ws/generate` accepts generation requests. There is no browser UI or REST generation endpoint. After the model finishes loading, run the client in another terminal:
 
 Health `status` is `"ok"` while requests can be admitted and `"busy"` when `admitted >= max_admitted` (both HTTP 200). It returns `"loading"` with HTTP 503 while the worker pools are unavailable. The separate `busy` boolean indicates active generation work, even when there is still queue capacity.
 
@@ -321,11 +321,24 @@ supports in `output_formats`. Each result is a `done` message (`"format":
 `SKINTOKENS_ENABLE_GLB_OUTPUT=1`; any other request is refused before its
 upload.
 
+**Request limits.** Before opening the WebSocket, clients can query `GET /limits`.
+The JSON response reports effective integer values using the environment variable
+names with the `SKINTOKENS_` prefix removed.
+`MAX_UPLOAD_MB` is measured in MiB (1 MiB = 1,048,576 bytes).
+`INPUT_MAX_NODES`, `INPUT_MAX_VERTICES`, `INPUT_MAX_FACES`,
+`INPUT_MAX_MESH_INSTANCES`, and `INPUT_MAX_PRIMITIVES` are geometry counts.
+The response also includes `MAX_NUM_SAMPLES`, `HEADER_TIMEOUT_SEC`,
+`UPLOAD_TIMEOUT_SEC`, and `MAX_QUEUE`. Use `/health` for
+current admission status and total admission capacity (`max_admitted`).
+If an input limit is misconfigured, `/limits` returns HTTP 500 with
+`input limits are unavailable`. The configuration details are logged on the server.
+
 **Format** (version 1, little-endian; full spec in
 [`rig_payload.py`](src/rig_package/glb_io/rig_payload.py)). The container is
-laid out like a GLB: `"SKRG"`, `u32 version`, `u32 total length`, then a JSON
+laid out like a GLB: `"TRRG"`, `u32 version`, `u32 total length`, then a JSON
 chunk and a BIN chunk.
 - **JSON chunk:**
+  - `format` (`"tokenrig"`) and `version` (`1`).
   - `joint_names`, `parents` (`-1` for roots), and `joint_heads`, which are bind-pose heads in glTF world space (Y-up).
   - `ground_offset`, the shift the server applies to meshes and joints together to put the model on the ground.
   - `vertex_count`, and `influences` (4).

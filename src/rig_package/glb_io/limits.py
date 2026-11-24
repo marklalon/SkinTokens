@@ -15,6 +15,10 @@ import os
 from dataclasses import dataclass, fields
 
 
+class InputLimitConfigError(RuntimeError):
+    """An invalid server-side input limit configuration."""
+
+
 def upload_limit_mb() -> int:
     """Shared upload and parser file-size limit, in MiB (1..1024)."""
     name = 'SKINTOKENS_MAX_UPLOAD_MB'
@@ -53,11 +57,15 @@ class InputLimits:
         for f in fields(cls):
             if f.name == 'max_file_bytes':
                 continue
-            raw = os.environ.get(prefix + f.name.upper())
+            name = prefix + f.name.upper()
+            raw = os.environ.get(name)
             if raw is not None and raw.strip():
-                value = int(raw)
+                try:
+                    value = int(raw)
+                except ValueError as exc:
+                    raise InputLimitConfigError(f'{name} must be a positive integer') from exc
                 if value <= 0:
-                    raise ValueError(f'{prefix + f.name.upper()} must be positive')
+                    raise InputLimitConfigError(f'{name} must be a positive integer')
                 values[f.name] = value
         return cls(**values)
 

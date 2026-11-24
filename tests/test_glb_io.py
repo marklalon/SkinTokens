@@ -216,6 +216,7 @@ def test_weight_encoding_roundtrip_across_sets(tmp_path, bits, sparse):
                        [str(j) for j in range(8)], skin,
                        group_per_vertex=8, weight_bits=bits)
     doc = Document(out.getvalue())
+    assert doc.data['asset']['generator'] == 'TokenRig'
     decoded = []
     for mesh in doc.data['meshes']:
         for prim in mesh['primitives']:
