@@ -73,7 +73,7 @@ from src.server.logs import (LOG_DATE_FORMAT, RequestTrace, bind_trace, configur
 configure_logging()
 logger = logging.getLogger("skintokens.serve")
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -150,7 +150,7 @@ def _parse_text_message(text) -> dict:
     (the gateway's event loop parses it, so it must stay cheap)."""
     if not isinstance(text, str):
         raise ValueError("expected a JSON text message")
-    if len(text) > config.MAX_TEXT_MESSAGE_BYTES:
+    if len(text) > config.MAX_TEXT_MESSAGE_BYTES or len(text.encode("utf-8")) > config.MAX_TEXT_MESSAGE_BYTES:
         raise ValueError(f"JSON message too large (max {config.MAX_TEXT_MESSAGE_BYTES} bytes)")
     try:
         message = json.loads(text)
@@ -450,13 +450,14 @@ async def health():
 
 
 @app.get("/limits")
-async def limits() -> dict[str, int]:
+async def limits(response: Response) -> dict[str, int]:
     """Report the limits clients need before submitting a generation request."""
     try:
         geometry = InputLimits.from_env()
     except InputLimitConfigError as exc:
         logger.error("Invalid input limit configuration: %s", exc)
         raise HTTPException(status_code=500, detail="input limits are unavailable") from exc
+    response.headers["Cache-Control"] = "max-age=300"
     return {
         "MAX_UPLOAD_MB": MAX_UPLOAD_MB,
         "INPUT_MAX_NODES": geometry.max_nodes,

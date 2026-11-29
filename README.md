@@ -330,6 +330,7 @@ names with the `SKINTOKENS_` prefix removed.
 The response also includes `MAX_NUM_SAMPLES`, `HEADER_TIMEOUT_SEC`,
 `UPLOAD_TIMEOUT_SEC`, and `MAX_QUEUE`. Use `/health` for
 current admission status and total admission capacity (`max_admitted`).
+Successful responses may be cached for 5 minutes.
 If an input limit is misconfigured, `/limits` returns HTTP 500 with
 `input limits are unavailable`. The configuration details are logged on the server.
 

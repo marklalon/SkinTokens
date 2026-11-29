@@ -66,6 +66,7 @@ def test_limits_reports_effective_configuration_without_workers(monkeypatch):
 
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "*"
+    assert response.headers["cache-control"] == "max-age=300"
     assert response.json() == {
         "MAX_UPLOAD_MB": 32,
         **geometry,
@@ -74,6 +75,13 @@ def test_limits_reports_effective_configuration_without_workers(monkeypatch):
         "UPLOAD_TIMEOUT_SEC": serve.config.UPLOAD_TIMEOUT_SEC,
         "MAX_QUEUE": serve.config.MAX_QUEUE,
     }
+
+
+def test_text_message_limit_counts_utf8_bytes(monkeypatch):
+    monkeypatch.setattr(serve.config, "MAX_TEXT_MESSAGE_BYTES", 12)
+    assert serve._parse_text_message('{"x":"é"}') == {"x": "é"}
+    with pytest.raises(ValueError, match="JSON message too large"):
+        serve._parse_text_message('{"x":"ééé"}')
 
 
 @pytest.mark.parametrize("value", ["0", "SKINTOKENS_INVALID"])
