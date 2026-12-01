@@ -8,6 +8,7 @@ Covered guarantees:
     ``max_new_tokens``, and its slot is reused;
   * a removed row frees its slot at once and the others keep decoding.
 """
+import gc
 import random
 from types import SimpleNamespace
 
@@ -195,6 +196,29 @@ def test_three_rows_replay_batch_three(model, slots, compile_step):
     assert set(finished) == {0, 1, 2}
     for key, ids in finished.items():
         check_row(model, *inserted[key], ids, max_new)
+
+
+def test_capture_is_not_broken_by_a_garbage_collected_graph(model):
+    """Destroying a CUDA graph during a capture invalidates it, so the garbage
+    collector must not free a dead graph in the middle of capture()."""
+    old = BatchDecoder(model, 1, 8, prompt_length=PROMPT + 2)
+    old.capture()
+    graphs = [old._graphs.pop(1)]
+    decoder = BatchDecoder(model, 1, 8, prompt_length=PROMPT + 2)
+    step = decoder._step
+
+    def step_with_garbage(b, cache):
+        if torch.cuda.is_current_stream_capturing():
+            cycle = [graphs.pop()]
+            cycle.append(cycle)
+            del cycle
+            _ = [[] for _ in range(10_000)]  # enough to trigger a collection
+        step(b, cache)
+
+    decoder._step = step_with_garbage
+    assert gc.isenabled()
+    decoder.capture()
+    assert not graphs and gc.isenabled()
 
 
 def test_a_removed_row_frees_its_slot_and_the_moved_row_keeps_decoding(model):

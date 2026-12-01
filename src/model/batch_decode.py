@@ -30,6 +30,7 @@ decoded alone, depending on how many other rows were running.
 """
 from __future__ import annotations
 
+import gc
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
@@ -352,20 +353,30 @@ class BatchDecoder:
             # captured below wraps them. One compilation per bucket.
             step = torch.compile(self._step, backend="inductor", dynamic=False)
         self._done.fill_(True)
-        # Autocast wraps the capture (not the other way round), as in generate().
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-            for b in self.buckets:
-                cache = self._caches[b] = self._cache(b)
-                stream = torch.cuda.Stream()
-                stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(stream):
-                    for _ in range(3):  # compile kernels, settle allocations
+        # Destroying a CUDA graph while another is being captured invalidates
+        # the capture, and the garbage collector may free a dead one (left in a
+        # reference cycle) at any allocation: free those now, then hold it off.
+        gc.collect()
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            # Autocast wraps the capture (not the other way round), as in generate().
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                for b in self.buckets:
+                    cache = self._caches[b] = self._cache(b)
+                    stream = torch.cuda.Stream()
+                    stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(stream):
+                        for _ in range(3):  # compile kernels, settle allocations
+                            step(b, cache)
+                    torch.cuda.current_stream().wait_stream(stream)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, pool=pool):
                         step(b, cache)
-                torch.cuda.current_stream().wait_stream(stream)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, pool=pool):
-                    step(b, cache)
-                self._graphs[b] = graph
+                    self._graphs[b] = graph
+        finally:
+            if gc_was_enabled:
+                gc.enable()
         torch.cuda.synchronize()
         self._reset()
 
