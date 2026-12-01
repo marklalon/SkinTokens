@@ -42,7 +42,7 @@ services:
       # holds its upload in the gateway, so this bounds gateway memory to
       # about (total workers + SKINTOKENS_MAX_QUEUE) * SKINTOKENS_MAX_UPLOAD_MB
       # (total workers = SKINTOKENS_WORKERS times the number of visible GPUs).
-      SKINTOKENS_MAX_QUEUE: ${SKINTOKENS_MAX_QUEUE:-16}
+      SKINTOKENS_MAX_QUEUE: ${SKINTOKENS_MAX_QUEUE:-64}
       # Time a client has to send its header / its whole upload, in seconds.
       SKINTOKENS_HEADER_TIMEOUT_SEC: ${SKINTOKENS_HEADER_TIMEOUT_SEC:-30}
       SKINTOKENS_UPLOAD_TIMEOUT_SEC: ${SKINTOKENS_UPLOAD_TIMEOUT_SEC:-300}
