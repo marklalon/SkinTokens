@@ -17,8 +17,10 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
+from ...errors import InputError
 from .builder import ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER, Builder
-from .document import Document, element_count, malformed_as_value_error, node_local_matrix
+from .document import (Document, element_count, malformed_as_input_error, malformed_as_value_error,
+                       node_local_matrix)
 from .limits import InputLimits, check_limit
 from ..skin_interp import clean_skin, select_top_k
 
@@ -27,6 +29,11 @@ Y_UP_TO_Z_UP = np.array([[1., 0., 0.], [0., 0., -1.], [0., 1., 0.]])
 Z_UP_TO_Y_UP = Y_UP_TO_Z_UP.T
 
 SUPPORTED_SCENE_EXT = ('.glb', '.gltf')
+
+# Largest magnitude of an uploaded node transform or vertex position: far above
+# any real model, far below what overflows float32 arithmetic.
+_MAX_UPLOAD_VALUE = 1e9
+_NODE_TRANSFORM_SIZES = (('translation', 3), ('rotation', 4), ('scale', 3), ('matrix', 16))
 
 
 def _is_triangle_primitive(prim: dict) -> bool:
@@ -85,6 +92,7 @@ class Scene:
         if self.document.limits is not None:
             # Before the hierarchy walk, whose per-node cost is the slow part.
             check_limit(len(nodes), self.document.limits.max_nodes, 'node count')
+            _check_node_transforms(nodes)
         self.nodes = nodes
         self.parent = np.full(len(nodes), -1, dtype=int)
         for i, node in enumerate(nodes):
@@ -152,8 +160,12 @@ class Scene:
             extent = np.ptp(single, axis=0)
         if not np.isfinite(single).all() or not np.isfinite(extent).all():
             raise ValueError('Input geometry has non-finite (NaN, infinite or out-of-range) vertex positions')
-        if not extent.max() > 0:
+        # A subnormal extent overflows float32 when normalization divides by it.
+        if not extent.max() >= np.finfo(np.float32).tiny:
             raise ValueError('Input geometry has zero extent (all vertices coincide)')
+        if self.document.limits is not None and np.abs(vertices).max() > _MAX_UPLOAD_VALUE:
+            raise ValueError('Input geometry has vertex positions of magnitude above '
+                             f'{_MAX_UPLOAD_VALUE:g}')
 
     def _check_mesh_limits(self, limits: InputLimits):
         """Bound decoded geometry from accessor metadata, before decoding any of it."""
@@ -224,6 +236,22 @@ class Scene:
 
 
 
+def _check_node_transforms(nodes) -> None:
+    """Reject node transforms that are not bounded numbers of the glTF size,
+    which NumPy would otherwise broadcast or convert (``"scale": [2]``,
+    ``"translation": ["1", "2", "3"]``) instead of failing."""
+    for node in nodes:
+        for key, size in _NODE_TRANSFORM_SIZES:
+            if key not in node:
+                continue
+            value = node[key]
+            # The comparison is False for NaN and infinity too.
+            if not (isinstance(value, list) and len(value) == size
+                    and all(type(x) in (int, float) and abs(x) <= _MAX_UPLOAD_VALUE for x in value)):
+                raise ValueError(f'Input node {key} must be {size} finite numbers '
+                                 f'of magnitude at most {_MAX_UPLOAD_VALUE:g}')
+
+
 def _triangulate(idx: np.ndarray, mode: int) -> np.ndarray:
     if mode == 4:
         faces = idx[:len(idx) // 3 * 3].reshape(-1, 3)
@@ -247,21 +275,25 @@ def load_scene(filepath, limits: Optional[InputLimits] = None, name: Optional[st
 
     ``filepath`` may also be the file's bytes, with ``name`` giving its
     extension (an in-memory glTF must embed its resources).
+
+    A file that cannot be used raises :class:`~src.errors.InputError`.
     """
     if isinstance(filepath, (bytes, bytearray, memoryview)):
         name = name or 'memory.glb'
         if Path(name).suffix.lower() not in SUPPORTED_SCENE_EXT:
-            raise ValueError(f'unsupported type: {Path(name).suffix}; expected one of {SUPPORTED_SCENE_EXT}')
-        return Scene(Document(bytes(filepath), name=name, limits=limits))
+            raise InputError(f'unsupported type: {Path(name).suffix}; expected one of {SUPPORTED_SCENE_EXT}')
+        with malformed_as_input_error(name):
+            return Scene(Document(bytes(filepath), name=name, limits=limits))
     path = Path(filepath)
     if not path.exists():
         raise RuntimeError(f'file does not exist: {filepath}')
     suffix = path.suffix.lower()
     if suffix in ('.glb', '.gltf'):
-        return Scene(Document(path, limits=limits))
+        with malformed_as_input_error(path.name):
+            return Scene(Document(path, limits=limits))
     if suffix == '.fbx':
-        raise ValueError('FBX input is not supported; convert the file to GLB first')
-    raise ValueError(f'unsupported type: {suffix}; expected one of {SUPPORTED_SCENE_EXT}')
+        raise InputError('FBX input is not supported; convert the file to GLB first')
+    raise InputError(f'unsupported type: {suffix}; expected one of {SUPPORTED_SCENE_EXT}')
 
 
 # ---------------------------------------------------------------------- #
@@ -576,11 +608,16 @@ def _write_skinned_glb(scene, filepath, rig: SkinnedRig):
             src = prim.json
             attrs = {'POSITION': _write_attribute(builder, prim.positions + shift, bounds=True)}
             if 'NORMAL' in src['attributes']:
-                # Checked before decoding: the count is not bounded by the limits.
-                if element_count(document.data['accessors'][src['attributes']['NORMAL']]['count']) != n:
-                    raise ValueError('Attribute NORMAL count does not match POSITION')
-                normals = document.accessor(src['attributes']['NORMAL'])
-                attrs['NORMAL'] = _write_attribute(builder, _unit(normals.astype(np.float64) @ normal_m.T))
+                # The one part of the input first read here, at export.
+                with malformed_as_input_error(document.path.name):
+                    # Checked before decoding: the count is not bounded by the limits.
+                    if element_count(document.data['accessors'][src['attributes']['NORMAL']]['count']) != n:
+                        raise ValueError('Attribute NORMAL count does not match POSITION')
+                    normals = document.accessor(src['attributes']['NORMAL']).astype(np.float64)
+                    if not np.isfinite(normals).all():
+                        raise ValueError('Input geometry has non-finite normals')
+                    normals = normals @ normal_m.T
+                attrs['NORMAL'] = _write_attribute(builder, _unit(normals))
             sl = slice(vertex_offset, vertex_offset + n)
             for s in range(ids_all.shape[1] // 4):
                 cols = slice(4 * s, 4 * s + 4)

@@ -22,6 +22,7 @@ from .skin_vae.autoencoders import SkinFSQCVAEModel
 from .spec import ModelSpec, ModelInput, VaeInput, TokenRigResult
 from .parse_encoder import MAP_MESH_ENCODER, get_mesh_encoder
 
+from ..errors import GenerationError
 from ..rig_package.info.asset import Asset
 from ..tokenizer.spec import Tokenizer
 from ..tokenizer.spec import DetokenizeOutput
@@ -566,9 +567,9 @@ class TokenRig(ModelSpec):
         """Set ``res.asset``: *asset*'s mesh with the predicted skeleton and its
         skin, interpolated onto the mesh vertices or, with
         ``interpolate_skin=False``, left at *sampled_vertices*. Raises
-        ``ValueError`` for a rig that cannot be decoded."""
+        :class:`GenerationError` for a rig that cannot be decoded."""
         if res.detokenize_output is None:
-            raise ValueError("generation produced an undecodable skeleton")
+            raise GenerationError("generation produced an undecodable skeleton")
         if res.skin_pred is None:
             where_eos = (
                 torch.where(res.output_ids == self.tokenizer.eos)[0]
@@ -578,7 +579,7 @@ class TokenRig(ModelSpec):
             if res.output_ids is not None and where_eos.numel() > 0:
                 actual = max(0, res.output_ids.shape[0] - where_eos[0].item() - 1)
             expected = res.detokenize_output.joints.shape[0] * self.tokens_per_skin
-            raise ValueError(
+            raise GenerationError(
                 "generation produced incomplete skin tokens: "
                 f"expected {expected}, got {actual}"
             )
@@ -892,7 +893,7 @@ def decode(
     
     where_eos = torch.where(inputs_ids == tokenizer.eos)
     if where_eos[0].shape[0] == 0:
-        raise ValueError("No EOS token found in inputs_ids")
+        raise GenerationError("generation ended before the skeleton was complete")
     where_eos = where_eos[0][:1]
     skeleton_tokens = inputs_ids[:where_eos+1]
     skeleton_tokens = np.array(skeleton_tokens.detach().cpu().numpy())

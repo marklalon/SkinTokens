@@ -228,8 +228,13 @@ async def _run(args) -> None:
             # payloads arrive compressed already.
             compression=None,
         ) as ws:
-            await ws.send(json.dumps(payload))
-            await ws.send(upload_data)
+            try:
+                await ws.send(json.dumps(payload))
+                await ws.send(upload_data)
+            except websockets.ConnectionClosed:
+                # The server refused the request while it was still uploading:
+                # its error frame has arrived and is read below.
+                pass
 
             glb_count = 0
             expected_samples = args.num_samples

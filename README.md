@@ -339,6 +339,18 @@ Successful responses may be cached for 5 minutes.
 If an input limit is misconfigured, `/limits` returns HTTP 500 with
 `input limits are unavailable`. The configuration details are logged on the server.
 
+**Rejected input and errors.** A request or upload the server cannot use
+(invalid parameters, a malformed or unsupported file) is answered with an `error`
+message that says why, and logged as a warning without a failure dump. Any other
+failure is logged as an error with a dump, and the client gets only the error
+type and the request id, or, when the model produced no usable rig, the reason.
+A `null` `filename` or generation parameter takes its default, like an omitted
+one. In uploads, node transforms must be finite numbers of the glTF size
+(`translation` and `scale` 3, `rotation` 4, `matrix` 16), and neither their
+values nor world-space vertex positions may exceed 1e9 in magnitude. In server
+code, raise `src.errors.InputError` for any new rejection of a user's input: a
+plain `ValueError` counts as a server failure.
+
 **Format** (version 1, little-endian; full spec in
 [`rig_payload.py`](src/rig_package/glb_io/rig_payload.py)). The container is
 laid out like a GLB: `"TRRG"`, `u32 version`, `u32 total length`, then a JSON

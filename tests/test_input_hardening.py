@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 import serve
+from src.errors import GenerationError, InputError
 from src.rig_package.glb_io import Builder, InputLimits
 from src.rig_package.info.asset import Asset
 from src.rig_package.parser.glb import GlbParser, transfer_rigging
@@ -293,8 +294,9 @@ def test_invalid_scene_roots_rejected(tmp_path, roots):
     ([[np.nan] * 3, [1, 0, 0], [0, 1, 0]], {}, "non-finite"),
     ([[np.inf, 0, 0], [1, 0, 0], [0, 1, 0]], {}, "non-finite"),
     ([[3e38, 0, 0], [-3e38, 0, 0], [0, 1, 0]], {}, "non-finite"),  # extent overflows float32
-    (TRIANGLE, {"matrix": [float("nan")] * 16}, "non-finite"),
-    (TRIANGLE, {"scale": [1e308] * 3}, "non-finite"),
+    # An upload is refused at its node transform, trusted input at its vertices.
+    (TRIANGLE, {"matrix": [float("nan")] * 16}, "non-finite|finite numbers"),
+    (TRIANGLE, {"scale": [1e308] * 3}, "non-finite|finite numbers"),
     (np.zeros((3, 3)), {}, "zero extent"),
     (TRIANGLE, {"scale": [0, 0, 0]}, "zero extent"),
 ])
@@ -343,15 +345,19 @@ def test_text_messages_bounded_and_validated(text, match):
     assert serve._parse_text_message('{"type": "cancel"}') == {"type": "cancel"}
 
 
-@pytest.mark.parametrize("filename", [{"a": 1}, 5, None, "a" * 256 + ".glb"])
+@pytest.mark.parametrize("filename", [{"a": 1}, 5, "a" * 256 + ".glb"])
 def test_request_filename_validated(filename):
-    with pytest.raises(ValueError, match="filename"):
+    with pytest.raises(InputError, match="filename"):
         serve._request_filename({"filename": filename})
     assert serve._request_filename({}) == "input.glb"
 
 
 def test_internal_error_details_stay_in_the_log():
-    assert serve._client_error_message(ValueError("bad mesh"), "r1") == "bad mesh"
+    assert serve._client_error_message(InputError("bad mesh"), "r1") == "bad mesh"
+    assert serve._client_error_message(GenerationError("no rig"), "r1") == "no rig; request r1"
+    # A ValueError that is not about the input is the server's own failure.
+    message = serve._client_error_message(ValueError(r"C:\srv\secret\path.py"), "r1")
+    assert message == "internal error (ValueError); request r1"
     message = serve._client_error_message(RuntimeError(r"C:\srv\secret\path.py failed"), "r1")
     assert "secret" not in message and "RuntimeError" in message and "r1" in message
 

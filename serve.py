@@ -76,7 +76,9 @@ logger = logging.getLogger("skintokens.serve")
 from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
+from src.errors import GenerationError, InputError
 from src.rig_package.glb_io.limits import InputLimitConfigError, InputLimits
 from src.server import config
 from src.server.config import GenParams, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, SUPPORTED_EXT
@@ -149,23 +151,35 @@ def _parse_text_message(text) -> dict:
     """A client's JSON text message as a dict, bounded in size before parsing
     (the gateway's event loop parses it, so it must stay cheap)."""
     if not isinstance(text, str):
-        raise ValueError("expected a JSON text message")
+        raise InputError("expected a JSON text message")
     if len(text) > config.MAX_TEXT_MESSAGE_BYTES or len(text.encode("utf-8")) > config.MAX_TEXT_MESSAGE_BYTES:
-        raise ValueError(f"JSON message too large (max {config.MAX_TEXT_MESSAGE_BYTES} bytes)")
+        raise InputError(f"JSON message too large (max {config.MAX_TEXT_MESSAGE_BYTES} bytes)")
     try:
         message = json.loads(text)
     except (ValueError, RecursionError):
-        raise ValueError("invalid JSON message") from None
+        raise InputError("invalid JSON message") from None
     if not isinstance(message, dict):
-        raise ValueError("expected a JSON object")
+        raise InputError("expected a JSON object")
     return message
 
 
 def _request_filename(req: dict) -> str:
-    filename = req.pop("filename", "input.glb")
+    filename = req.pop("filename", None)
+    if filename is None:  # omitted or null
+        return "input.glb"
     if not isinstance(filename, str) or len(filename) > config.MAX_FILENAME_CHARS:
-        raise ValueError(f"filename must be a string of at most {config.MAX_FILENAME_CHARS} characters")
+        raise InputError(f"filename must be a string of at most {config.MAX_FILENAME_CHARS} characters")
     return filename
+
+
+def _request_params(req: dict) -> GenParams:
+    """The request's generation parameters. A null one takes its default, like
+    an omitted one; unknown fields are ignored."""
+    try:
+        return GenParams(**{k: v for k, v in req.items()
+                            if k in GenParams.model_fields and v is not None})
+    except ValidationError as exc:
+        raise InputError(str(exc)) from None
 
 
 def _unsupported_output_message(output: str) -> str:
@@ -214,12 +228,15 @@ def _admission_limit() -> int:
 
 def _client_error_message(exc: BaseException, request_id: str) -> str:
     """What a client is told about a failure: the message of an invalid request
-    or input (``ValueError``, including parameter validation), else only the
-    error type; details of internal errors stay in the server log."""
+    or input (:class:`InputError`) or of a failed generation
+    (:class:`GenerationError`), else only the error type; details of internal
+    errors stay in the server log."""
     if isinstance(exc, InputLimitConfigError):
         return f"input limits are unavailable; request {request_id}"
-    if isinstance(exc, ValueError):
+    if isinstance(exc, InputError):
         return str(exc)
+    if isinstance(exc, GenerationError):
+        return f"{exc}; request {request_id}"
     return f"internal error ({type(exc).__name__}); request {request_id}"
 
 
@@ -227,9 +244,9 @@ def _validate_upload(file_data: bytes, filename: str) -> str:
     """The upload's (supported) suffix; the client's filename is used for nothing else."""
     suffix = Path(str(filename)).suffix.lower()
     if suffix not in SUPPORTED_EXT:
-        raise ValueError(f"Unsupported file format: {suffix}. Supported: {SUPPORTED_EXT}")
+        raise InputError(f"Unsupported file format: {suffix}. Supported: {SUPPORTED_EXT}")
     if len(file_data) > MAX_UPLOAD_BYTES:
-        raise ValueError(f"Uploaded file is too large: {len(file_data)} bytes "
+        raise InputError(f"Uploaded file is too large: {len(file_data)} bytes "
                          f"(max {MAX_UPLOAD_MB} MB)")
     return suffix
 
@@ -474,7 +491,7 @@ async def limits(response: Response) -> dict[str, int]:
 
 # Errors caused by the request itself (bad parameters or upload, a client that
 # went away): logged as warnings; anything else as an error.
-_CLIENT_ERRORS = (ValueError, WebSocketDisconnect)
+_CLIENT_ERRORS = (InputError, WebSocketDisconnect)
 
 
 def _is_benign_ws_disconnect(exc: BaseException) -> bool:
@@ -664,7 +681,7 @@ async def ws_generate(ws: WebSocket):
         # Unknown fields (e.g. the sampling knobs older clients still send) are
         # ignored. A request without a seed gets one here, so it can be reported
         # with the result and the run reproduced.
-        params = GenParams(**{k: v for k, v in req.items() if k in GenParams.model_fields}).with_seed()
+        params = _request_params(req).with_seed()
         record.params = params.model_dump()
         if params.output not in config.OUTPUT_FORMATS:
             await reject(_unsupported_output_message(params.output))

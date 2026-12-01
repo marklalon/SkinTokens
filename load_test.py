@@ -120,9 +120,12 @@ async def one_request(server: str, name: str, data: bytes, seed: int, output: st
         async with websockets.connect(websocket_url(server),
                                       max_size=None, open_timeout=30,
                                       compression=None) as ws:
-            await ws.send(json.dumps({"filename": Path(name).name, "seed": seed,
-                                      "output": output}))
-            await ws.send(data)
+            try:
+                await ws.send(json.dumps({"filename": Path(name).name, "seed": seed,
+                                          "output": output}))
+                await ws.send(data)
+            except websockets.ConnectionClosed:
+                pass  # Refused mid-upload: the error frame is read below.
             expected, received, size = 1, 0, 0
             async for raw in ws:
                 now = time.perf_counter() - started

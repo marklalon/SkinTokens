@@ -2,6 +2,7 @@
 import logging
 
 import serve
+from src.errors import InputError
 from src.server import log_archive, logs
 
 
@@ -60,7 +61,7 @@ def test_rejections_and_client_errors_write_no_dump(tmp_path, monkeypatch):
     assert busy.status == "rejected"
     bad = serve._RequestRecord("bad1", None)
     bad.raw_header = "not json"
-    bad.fail(ValueError("invalid JSON message"))
+    bad.fail(InputError("invalid JSON message"))
     bad.save()
     assert bad.status == "error" and not bad.server_error
     assert not (tmp_path / "dump").exists()

@@ -17,6 +17,7 @@ from urllib.parse import unquote
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from ...errors import InputError
 from .limits import InputLimits, check_limit
 
 _DTYPES = {5120: 'i1', 5121: 'u1', 5122: '<i2', 5123: '<u2', 5125: '<u4', 5126: '<f4'}
@@ -38,6 +39,21 @@ def malformed_as_value_error(name):
         yield
     except (KeyError, TypeError, AttributeError, IndexError) as exc:
         raise ValueError(f'Malformed glTF {name}: {type(exc).__name__}: {exc}') from exc
+
+
+@contextmanager
+def malformed_as_input_error(name):
+    """For code that reads an input file: whatever a bad file makes it raise,
+    NumPy's and SciPy's own errors and out-of-range numbers included, is an
+    :class:`InputError`."""
+    try:
+        yield
+    except InputError:
+        raise
+    except ValueError as exc:
+        raise InputError(str(exc)) from exc
+    except (KeyError, TypeError, AttributeError, IndexError, OverflowError) as exc:
+        raise InputError(f'Malformed glTF {name}: {type(exc).__name__}: {exc}') from exc
 
 
 def element_count(value, what: str = 'accessor count') -> int:
