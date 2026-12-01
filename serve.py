@@ -128,7 +128,7 @@ class ServerState:
     billing_service: Optional[billing.Billing] = None
 
     @property
-    def busy(self) -> bool:
+    def working(self) -> bool:
         return self.active_jobs > 0
 
 
@@ -504,7 +504,7 @@ async def health():
     max_admitted = _admission_limit()
     return {
         "status": "busy" if state.admitted >= max_admitted else "ok",
-        "busy": state.busy,
+        "working": state.working,
         "active_jobs": state.active_jobs,
         "admitted": state.admitted,
         "max_admitted": max_admitted,

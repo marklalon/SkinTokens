@@ -101,7 +101,7 @@ def test_waiting_request_gets_queue_heartbeats_in_fifo_order():
 
     status = run_with_pool(scenario, size=1)
     assert beats and beats[0] == ("worker", 0)
-    assert status["busy"] == 0 and status["queued"] == 0
+    assert status["working"] == 0 and status["queued"] == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -159,7 +159,7 @@ def test_generate_cancellation_raises_with_reason(cancel_after):
 
     gpu_status, cpu_status = run_with_stages(scenario)
     assert serve.state.active_jobs == 0
-    assert gpu_status["busy"] == 0 and cpu_status["busy"] == 0
+    assert gpu_status["working"] == 0 and cpu_status["working"] == 0
 
 
 # --------------------------------------------------------------------------- #

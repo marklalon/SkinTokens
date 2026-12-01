@@ -595,7 +595,7 @@ class WorkerPool:
             "gpus": self.gpus,
             "ready": len(ready),
             "slots": sum(w.slots for w in ready),
-            "busy": sum(1 for w in ready if w.running),
+            "working": sum(1 for w in ready if w.running),
             "running": sum(len(w.running) for w in ready),
             "idle": len(self._idle),
             "queued": sum(1 for waiter in self._waiters if not waiter.done()),

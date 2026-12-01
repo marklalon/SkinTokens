@@ -38,7 +38,8 @@ def test_health_tracks_admission_capacity(monkeypatch, active_jobs):
         assert body["status"] == expected
         assert body["admitted"] == admitted
         assert body["max_admitted"] == 8
-        assert body["busy"] is (active_jobs > 0)
+        assert body["working"] is (active_jobs > 0)
+        assert "busy" not in body
 
 
 def test_health_loading_takes_precedence_over_full_queue():
