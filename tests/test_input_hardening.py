@@ -418,6 +418,27 @@ def test_ws_rejects_bad_frames_and_params():
     assert serve.state.admitted == 0
 
 
+@pytest.mark.parametrize("auth", [{"access_token": "secret-token"}, None])
+def test_ws_keeps_the_access_token_out_of_a_failure_dump(monkeypatch, tmp_path, auth):
+    monkeypatch.setenv("SKINTOKENS_OUTPUT_ROOT", str(tmp_path))
+    header = {"filename": "a.glb", "num_samples": 1} | ({"auth": auth} if auth else {})
+    raw = json.dumps(header, separators=(",", ":"))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("boom")  # a server error after the header: the request is dumped
+
+    monkeypatch.setattr(serve, "CancellationToken", fail)  # made once the upload is in
+    assert "RuntimeError" in _run_ws(_FakeWs(raw, b"upload"))
+    (dump,) = (tmp_path / "dump").glob("*/*")
+    kept = (dump / "params.json").read_text()
+    assert json.loads(kept) == {"filename": "a.glb", "num_samples": 1}
+    assert not any(b"secret-token" in path.read_bytes() for path in dump.iterdir())
+    # A header without a token is kept verbatim.
+    if not auth:
+        assert kept == raw
+    assert serve.state.admitted == 0
+
+
 def test_ws_refuses_requests_beyond_the_queue_limit(monkeypatch):
     monkeypatch.setattr(serve.config, "WORKERS_PER_GPU", 1)
     monkeypatch.setattr(serve.config, "CPU_WORKERS", 2)

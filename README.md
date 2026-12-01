@@ -321,6 +321,11 @@ supports in `output_formats`. Each result is a `done` message (`"format":
 `SKINTOKENS_ENABLE_GLB_OUTPUT=1`; any other request is refused before its
 upload.
 
+Clients of a signed-in MotionCross user send their access token as
+`"auth": {"access_token": …}` in the request header, and as
+`Authorization: Bearer …` on HTTP requests. Both are accepted and not checked
+yet. `auth` is dropped on receipt, so no failure dump keeps it.
+
 **Request limits.** Before opening the WebSocket, clients can query `GET /limits`.
 The JSON response reports effective integer values using the environment variable
 names with the `SKINTOKENS_` prefix removed.

@@ -643,6 +643,11 @@ async def ws_generate(ws: WebSocket):
         record.raw_header = header
         req = _parse_text_message(header)
         record.header_valid = True
+        # A client of a signed-in user puts its access token in "auth". It is
+        # accepted and not used, and dropped here so that no dump keeps it.
+        if "auth" in req:
+            del req["auth"]
+            record.raw_header = json.dumps(req)
         logger.debug("[%s] WebSocket generation request received", request_id)
 
         if not state.ready or state.pool is None or state.cpu_pool is None:
