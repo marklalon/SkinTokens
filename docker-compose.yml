@@ -8,9 +8,10 @@ services:
     image: skintokens:cu128-torch2.11.0
     container_name: skintokens
     restart: unless-stopped
-    # Allow the request handlers to end and the worker pools to close (30s,
-    # plus termination fallback) before Docker resorts to SIGKILL.
-    stop_grace_period: 60s
+    # Allow the request handlers to end, the worker pools to close (30s, plus
+    # termination fallback) and pending charges to settle (10s) before Docker
+    # resorts to SIGKILL.
+    stop_grace_period: 90s
     # All host GPUs: the worker pool pins its workers to the cards
     # round-robin (SKINTOKENS_WORKERS per GPU).
     gpus: all
@@ -61,6 +62,14 @@ services:
       SKINTOKENS_INPUT_MAX_FACES: ${SKINTOKENS_INPUT_MAX_FACES:-1000000}
       SKINTOKENS_INPUT_MAX_MESH_INSTANCES: ${SKINTOKENS_INPUT_MAX_MESH_INSTANCES:-128}
       SKINTOKENS_INPUT_MAX_PRIMITIVES: ${SKINTOKENS_INPUT_MAX_PRIMITIVES:-256}
+      # MotionCrossOL accounts and credits (README, "Accounts and credits").
+      # Billing is on when both the site URL and its service key are set, and
+      # off when neither is. The key is a secret: set it in the host environment
+      # or a .env file only, never here.
+      SKINTOKENS_SITE_URL: ${SKINTOKENS_SITE_URL:-}
+      SKINTOKENS_SERVICE_KEY: ${SKINTOKENS_SERVICE_KEY:-}
+      SKINTOKENS_SITE_TIMEOUT_SEC: ${SKINTOKENS_SITE_TIMEOUT_SEC:-}
+      SKINTOKENS_CHARGE_HEARTBEAT_SEC: ${SKINTOKENS_CHARGE_HEARTBEAT_SEC:-}
     volumes:
       - skintokens-outputs:/data/outputs
     working_dir: /workspace/SkinTokens

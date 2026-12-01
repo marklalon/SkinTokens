@@ -11,6 +11,9 @@ venv/
 env/
 .env/
 
+# Compose settings, including the billing service key
+.env
+
 # ignore tmp & output files
 _data/
 ckpt/

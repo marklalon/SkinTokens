@@ -8,8 +8,9 @@ pool's total slots requests run in parallel: their parsing, GPU inference
 and export never wait on one another. The pool is sized as
 *per-GPU workers* times the number of visible GPUs: workers are pinned to the
 cards round-robin (each sees its one GPU as ``cuda:0``). Requests wait for a
-free slot in FIFO order and go to the least busy worker with one; a waiting
-request gets a once-per-second queue heartbeat.
+free slot, higher ``priority`` first and in FIFO order within one, and go to
+the least busy worker with a slot; a waiting request gets a once-per-second
+queue heartbeat.
 
 A request can be cancelled while it waits (it leaves the queue) or while it
 runs (the worker is told to stop it and is free again once it has).
@@ -19,8 +20,9 @@ the request it was running; the pool starts a replacement on the same GPU.
 
 A pool with ``cuda=False`` runs CPU-only workers, which see no GPU at all
 (the server's CPU stages, :mod:`src.server.stages`). A request submitted with
-``urgent=True`` waits ahead of all non-urgent ones (in FIFO order among the
-urgent), so a request's last stage is not stuck behind new requests' first.
+``urgent=True`` waits ahead of all non-urgent ones, whatever their priority
+(the urgent are ordered by priority and arrival among themselves), so a
+request's last stage is not stuck behind new requests' first.
 
 Adapted from the AnyCross server's worker pool.
 """
@@ -286,9 +288,12 @@ class WorkerPool:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._workers: list[_Worker] = []
         self._idle: deque[_Worker] = deque()
+        # The waiting requests, kept in the order they will be served.
         self._waiters: deque[asyncio.Future] = deque()
-        # The waiters of urgent requests, all ahead of the others in _waiters.
+        # The waiters of urgent requests, all ahead of the others in _waiters,
+        # and the priority of every waiter whose priority is not 0.
         self._urgent: set[asyncio.Future] = set()
+        self._priorities: dict[asyncio.Future, int] = {}
         self._ids = itertools.count(1)
         self._closing = False
         self._respawns: set[asyncio.Task] = set()
@@ -407,7 +412,7 @@ class WorkerPool:
     # ── dispatch ─────────────────────────────────────────────────────────────
 
     def _release(self, worker: _Worker) -> None:
-        """Hand a worker's free slot to the longest-waiting request, or park it
+        """Hand a worker's free slot to the next waiting request, or park it
         (``_idle`` holds one entry per free slot)."""
         if not worker.alive or self._closing:
             return
@@ -428,18 +433,25 @@ class WorkerPool:
         self._idle.remove(worker)
         return worker
 
-    def _enqueue(self, waiter: asyncio.Future, urgent: bool) -> None:
-        if not urgent:
-            self._waiters.append(waiter)
-            return
-        position = 0
-        while position < len(self._waiters) and self._waiters[position] in self._urgent:
-            position += 1
-        self._urgent.add(waiter)
+    def _order(self, waiter: asyncio.Future) -> tuple[bool, int]:
+        """A waiter's place in the queue: lower is served first."""
+        return waiter not in self._urgent, -self._priorities.get(waiter, 0)
+
+    def _enqueue(self, waiter: asyncio.Future, urgent: bool, priority: int) -> None:
+        if urgent:
+            self._urgent.add(waiter)
+        if priority:
+            self._priorities[waiter] = priority
+        # Behind every waiter of the same order: they arrived earlier.
+        order = self._order(waiter)
+        position = len(self._waiters)
+        while position and self._order(self._waiters[position - 1]) > order:
+            position -= 1
         self._waiters.insert(position, waiter)
 
     async def _acquire(self, queue_callback: Optional[QueueCallback], queue_phase: str,
-                       cancelled: Optional[asyncio.Event], urgent: bool = False) -> _Worker:
+                       cancelled: Optional[asyncio.Event], urgent: bool = False,
+                       priority: int = 0) -> _Worker:
         if self._closing:
             raise RuntimeError("the server is shutting down")
         if cancelled is not None and cancelled.is_set():
@@ -447,7 +459,7 @@ class WorkerPool:
         if self._idle and not self._waiters:
             return self._take_idle()
         waiter = self._loop.create_future()
-        self._enqueue(waiter, urgent)
+        self._enqueue(waiter, urgent, priority)
         heartbeat = None
         if queue_callback is not None:
             started = time.monotonic()
@@ -480,6 +492,7 @@ class WorkerPool:
             raise
         finally:
             self._urgent.discard(waiter)
+            self._priorities.pop(waiter, None)
             # Not awaited: an await here could lose a worker already handed over.
             if heartbeat is not None:
                 heartbeat.cancel()
@@ -502,7 +515,7 @@ class WorkerPool:
                      queue_phase: str = "worker",
                      cancelled: Optional[asyncio.Event] = None,
                      cancel_reason: Callable[[], str] = lambda: "generation cancelled",
-                     urgent: bool = False) -> Any:
+                     urgent: bool = False, priority: int = 0) -> Any:
         """Run one request on the next free worker and return its result.
 
         *on_start* is awaited when the request gets a worker; *on_progress*
@@ -516,11 +529,12 @@ class WorkerPool:
         really stopped it (so its worker is free again). Cancelling the call
         itself also asks the worker to stop the job.
 
-        An *urgent* request waits ahead of every non-urgent one.
+        An *urgent* request waits ahead of every non-urgent one; among equally
+        urgent ones a higher *priority* is served first.
         """
         started = False
         while True:
-            worker = await self._acquire(queue_callback, queue_phase, cancelled, urgent)
+            worker = await self._acquire(queue_callback, queue_phase, cancelled, urgent, priority)
             if not started:
                 started = True
                 try:

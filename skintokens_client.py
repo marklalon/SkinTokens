@@ -4,6 +4,9 @@ Example:
     python skintokens_client.py --input assets/character.glb --output out.glb
     python skintokens_client.py --input model.glb --server 127.0.0.1:8087
 
+A server with billing on needs a signed-in MotionCross user's access token:
+``--access-token``, or the ``SKINTOKENS_ACCESS_TOKEN`` environment variable.
+
 By default the server sends a rig payload (skeleton and skin only, several
 times smaller than a GLB) and this client adds it to the input file: the output
 is the input GLB/glTF (as a GLB) with its node structure, materials, textures
@@ -68,6 +71,29 @@ def _sample_output_path(output_path: str, sample_index: int, total_samples: int)
         return output_path
     path = Path(output_path)
     return str(path.with_name(f"{path.stem}_{sample_index}{path.suffix or '.glb'}"))
+
+
+def _split_result(frame: bytes, sizes) -> list[bytes]:
+    """The samples of a result frame, sliced by the ``done`` message's
+    ``payload_sizes``, which must add up to its length."""
+    if (not isinstance(sizes, list) or not sizes
+            or any(type(size) is not int or size < 0 for size in sizes)):
+        raise RuntimeError(f"server sent no usable payload_sizes: {sizes!r}")
+    if sum(sizes) != len(frame):
+        raise RuntimeError(f"result frame has {len(frame)} bytes, but its samples "
+                           f"add up to {sum(sizes)}")
+    samples, start = [], 0
+    for size in sizes:
+        samples.append(frame[start:start + size])
+        start += size
+    return samples
+
+
+def _error_text(message: dict) -> str:
+    """An ``error`` message for the user, with its ``code`` when it has one."""
+    text = message.get("message") or "unknown server error"
+    code = message.get("code")
+    return f"[{code}] {text}" if code else text
 
 
 def _write(path: str, data: bytes) -> None:
@@ -212,6 +238,8 @@ async def _run(args) -> None:
         "seed": args.seed,
         "output": args.output_format,
     }
+    if token := getattr(args, "access_token", None):
+        payload["auth"] = {"access_token": token}
     # Parsed before connecting, so an input that cannot be rigged fails early.
     rebuild = _rebuilder(file_data, filename, args.auto_ground) if args.output_format == "rig" else None
 
@@ -236,28 +264,23 @@ async def _run(args) -> None:
                 # its error frame has arrived and is read below.
                 pass
 
-            glb_count = 0
-            expected_samples = args.num_samples
-            pending_sample_index = 0
-            pending_format = args.output_format
+            payload_sizes = None  # of the result frame, from the done message
+            result_format = args.output_format
             try:
                 async for raw_message in ws:
                     if isinstance(raw_message, bytes):
-                        sample_output = _sample_output_path(
-                            args.output, pending_sample_index, expected_samples
-                        )
-                        glb_count += 1
-                        if pending_format == "rig":
-                            glb = rebuild(raw_message)
-                            print(f"[client] received {len(raw_message)} bytes (rig payload); "
-                                  f"added the rig to the input ({len(glb)} bytes GLB)")
-                        else:
-                            glb = raw_message
-                        _write(sample_output, glb)
-                        print(f"[client] saved {len(glb)} bytes -> {sample_output}")
-                        if glb_count >= expected_samples:
-                            return
-                        continue
+                        samples = _split_result(raw_message, payload_sizes)
+                        for index, sample in enumerate(samples):
+                            sample_output = _sample_output_path(args.output, index, len(samples))
+                            if result_format == "rig":
+                                glb = rebuild(sample)
+                                print(f"[client] received {len(sample)} bytes (rig payload); "
+                                      f"added the rig to the input ({len(glb)} bytes GLB)")
+                            else:
+                                glb = sample
+                            _write(sample_output, glb)
+                            print(f"[client] saved {len(glb)} bytes -> {sample_output}")
+                        return
 
                     message = json.loads(raw_message)
                     stage = message.get("stage", "unknown")
@@ -274,24 +297,24 @@ async def _run(args) -> None:
                             message.get("elapsed_sec"),
                         )
                     elif stage == "done":
-                        expected_samples = int(message.get("num_samples", expected_samples))
-                        pending_sample_index = int(message.get("sample_index", glb_count))
-                        pending_format = message.get("format", args.output_format)
-                        if pending_format not in ("rig", "glb"):
-                            raise RuntimeError(f"server sent an unknown format {pending_format!r}")
-                        if pending_format == "rig" and rebuild is None:
+                        payload_sizes = message.get("payload_sizes")
+                        result_format = message.get("format", args.output_format)
+                        if result_format not in ("rig", "glb"):
+                            raise RuntimeError(f"server sent an unknown format {result_format!r}")
+                        if result_format == "rig" and rebuild is None:
                             rebuild = _rebuilder(file_data, filename, args.auto_ground)
                         progress.update(100, "complete", message.get("elapsed_sec"))
                         progress.finish()
-                        if pending_sample_index == 0 and message.get("seed") is not None:
+                        if message.get("seed") is not None:
                             print(f"[client] seed {message['seed']} (pass --seed to reproduce)")
-                        # The result frame (rig payload or GLB) follows the done message
+                        if message.get("charge_id"):
+                            print(f"[client] charge {message['charge_id']}")
+                        # The result frame with every sample follows the done message
                         continue
                     elif stage == "cancelled":
                         raise asyncio.CancelledError(message.get("message"))
                     elif stage == "error":
-                        err_msg = message.get("message") or "unknown server error"
-                        raise RuntimeError(err_msg)
+                        raise RuntimeError(_error_text(message))
                     else:
                         print(f"[client] server stage: {stage}")
             except asyncio.CancelledError:
@@ -334,6 +357,9 @@ def main() -> None:
                         help="Move the rigged model so its bottom sits on Z=0 (default: on; "
                              "--no-auto-ground keeps the model in place; needs --output-format rig, "
                              "as the server's GLB is always grounded)")
+    parser.add_argument("--access-token", default=os.environ.get("SKINTOKENS_ACCESS_TOKEN"),
+                        help="Access token of a signed-in MotionCross user, needed by a server "
+                             "with billing on (default: SKINTOKENS_ACCESS_TOKEN)")
     parser.add_argument("--timeout", type=int, default=30, help="Connection timeout seconds")
     args = parser.parse_args()
     if not args.auto_ground and args.output_format == "glb":

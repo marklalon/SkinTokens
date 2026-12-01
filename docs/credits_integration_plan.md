@@ -1,7 +1,9 @@
 # MotionCrossOL accounts and credits: RigBackend integration plan
 
-Status: **planned, not implemented.** Today the server accepts the header's
-`auth` field, drops it and checks nothing (`serve.py`, `ws_generate`).
+Status: **implemented** (2026-12-01). The behaviour is documented in the
+[README](../README.md#accounts-and-credits). Section 10 lists what was decided
+during implementation; where it differs from the sections above, it applies.
+The sections above describe the work as planned.
 
 This server is the **RigBackend** of MotionCrossOL's plan
 (`MotionCrossOL/docs/plan.md`, section 9). The website side of that contract is
@@ -343,6 +345,16 @@ would let a modified client withhold the confirmation and pay nothing, so this
 is accepted; an admin can make it up with a credit grant on the site. AnyCross
 behaves the same way.
 
+**A rig released at the last moment may keep its namings.** `done` carries
+`charge_id` before the frame is sent. The website includes namings while the rig
+charge is reserved, and they stay free if it is released. A client that made the
+frame's send wait after `done`, then broke the connection, would get those
+namings without paying for the rig. With the installed Uvicorn a send waits only
+while the connection's write buffer is full, so this needs a precise race
+between those two sends; it was not reproduced. Closing it means committing
+before `done` is sent (which charges a client that leaves between the two), or a
+website that charges included namings when their rig is released.
+
 ## 9. Out of scope
 
 - Changes to the website's contract, ledger and texts.
@@ -351,3 +363,15 @@ behaves the same way.
 - Priority between rows inside a batching GPU worker, and aging of low-priority
   requests.
 - Cost estimates here: the site owns all prices and limits.
+
+## 10. Decisions made during implementation
+
+| Topic | Decision |
+| --- | --- |
+| Billing client of a request | A request keeps the one it started with, so a shutdown under way cannot let it run uncharged. |
+| `auth: null`, `access_token: null` | No token, as when omitted (`auth_required`). |
+| After delivery | A failing or cancelled close leaves the request `done` and its charge committed. |
+| Aborted transfer | The test covers a reset, a close, a close frame and a stall past the ping timeout. All stay charged with Uvicorn 0.43 (Windows) and 0.54 (the Linux image). |
+| `.env` | `.gitignore` ignored only a `.env/` directory. `.env` files are ignored now, and a test keeps values of the billing settings out of `docker-compose.yml`. |
+| AnyCross findings (section 5) | A service key committed as a Compose default, and a flaky billing test: both fixed there (section 7 of its plan). |
+| End-to-end check (7.2) | Run against a throwaway database and the built website instead of the local development one, with this server's code in its Linux image and a billed AnyCross. Pro allows 2 samples, so the larger batches used Ultra. Step 6 ran MotionCross's client code in Node, not the Web UI. |

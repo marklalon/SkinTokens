@@ -17,15 +17,20 @@ the GPU pool runs ``SKINTOKENS_WORKERS`` workers **on each** visible GPU
 (pinned round-robin, each worker sees its card as ``cuda:0``). The CPU workers (``SKINTOKENS_CPU_WORKERS``) load no model and
 see no GPU (``src/server/stages.py``). So with one GPU worker, the next
 request is parsed while the current one is on the GPU, and the previous one
-is exported meanwhile. A request waits for each stage's free worker in FIFO
-order (exports ahead of new parses) and gets a once-per-second queue
-heartbeat meanwhile.
+is exported meanwhile. A request waits for each stage's free worker (exports
+ahead of new parses; then by its plan's priority when billing is on, else in
+FIFO order) and gets a once-per-second queue heartbeat meanwhile.
 
 Clients submit a 3D file (GLB/GLTF) and receive, over WebSocket, a rig payload
 (skeleton and skin only; the client adds it to the file it uploaded, see
 ``src/rig_package/glb_io/rig_payload.py``) or, if enabled, the whole rigged
-GLB. See ``src/server/pipeline.py`` for the model side (and a note on how far
-results are reproducible).
+GLB. All samples of a request come in one binary frame, so a result is
+delivered whole or not at all. See ``src/server/pipeline.py`` for the model
+side (and a note on how far results are reproducible).
+
+With billing on (:mod:`src.server.billing`), a request reserves its cost at
+MotionCrossOL before its upload is read, and the charge is committed once the
+result frame has been sent, or else released.
 
 Run:
     python serve.py --host 0.0.0.0 --port 8087
@@ -50,9 +55,17 @@ Environment variables:
                               Time a client has to send its header (30) / file (300)
     SKINTOKENS_MAX_UPLOAD_MB, SKINTOKENS_INPUT_*  Upload size and geometry limits
                               (src/rig_package/glb_io/limits.py)
+    SKINTOKENS_SITE_URL / SKINTOKENS_SERVICE_KEY  MotionCrossOL base URL and this
+                              backend's service key: both set turns billing on,
+                              neither leaves it off
+    SKINTOKENS_SITE_TIMEOUT_SEC / SKINTOKENS_CHARGE_HEARTBEAT_SEC
+                              Per-call timeout for the site (5) / interval of a
+                              reservation's heartbeats (300)
 
-The server has no authentication and accepts WebSocket connections from any
-origin: expose it only on a trusted network or behind an authenticating proxy.
+With billing off the server has no authentication; with it on, only
+``/ws/generate`` is checked. It accepts WebSocket connections from any origin:
+without billing, expose it only on a trusted network or behind an
+authenticating proxy.
 """
 
 import argparse
@@ -80,7 +93,7 @@ from pydantic import ValidationError
 
 from src.errors import GenerationError, InputError
 from src.rig_package.glb_io.limits import InputLimitConfigError, InputLimits
-from src.server import config
+from src.server import billing, config
 from src.server.config import GenParams, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, SUPPORTED_EXT
 from src.server.pool import WorkerPool
 from src.server.worker import GenerationCancelled
@@ -111,6 +124,8 @@ class ServerState:
     # Requests past their header, holding (or receiving) an upload: running,
     # waiting for a worker or still uploading. Capped by ``_admission_limit``.
     admitted: int = 0
+    # The charges API client, or None while billing is off.
+    billing_service: Optional[billing.Billing] = None
 
     @property
     def busy(self) -> bool:
@@ -259,6 +274,7 @@ async def _generate(
     progress_callback=None,
     cancellation: Optional[CancellationToken] = None,
     queue_callback=None,
+    priority: int = 0,
 ):
     """Run one generation: ``prepare`` on a CPU worker, ``infer`` on a GPU
     worker, ``export`` on a CPU worker, each on the next free one.
@@ -267,7 +283,8 @@ async def _generate(
     for each progress event of the stages, ``elapsed`` counted from when the
     first stage started. ``queue_callback`` (async) is invoked once per second
     with ``(phase, waited_sec, queue_ahead)`` while the request waits for a
-    worker, ``phase`` being the stage it waits for.
+    worker, ``phase`` being the stage it waits for. *priority* is the request's
+    rank in every stage's queue (higher first).
 
     The stages hand their data on as packed bytes the gateway only forwards.
 
@@ -304,6 +321,7 @@ async def _generate(
         queue_callback=queue_callback,
         cancelled=cancellation.event,
         cancel_reason=lambda: cancellation.reason,
+        priority=priority,
     )
     state.active_jobs += 1
     try:
@@ -394,8 +412,40 @@ def _worker_options() -> dict:
             "cpu_threads": _cpu_threads(), "batch_slots": config.BATCH_SLOTS}
 
 
+async def _start_billing() -> None:
+    """Set billing up from the environment; an invalid setting or a refused
+    service key fails startup."""
+    settings = billing.BillingConfig.from_env()
+    if settings is None:
+        logger.info("Billing is off")
+        return
+    logger.info("Billing is on, site=%s", settings.site_url)
+    service = billing.Billing(settings)
+    await service.start()
+    state.billing_service = service
+
+
+async def _stop_billing() -> None:
+    """Wait (bounded) for pending settles; a second call does nothing."""
+    service, state.billing_service = state.billing_service, None
+    if service is not None:
+        await service.close()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Before the pools, so a bad billing setting fails before any model loads.
+    await _start_billing()
+    try:
+        async with _pools():
+            yield
+    finally:
+        await _stop_billing()
+
+
+@asynccontextmanager
+async def _pools():
+    """The worker pools, for as long as the server serves."""
     gpus = visible_gpu_count()
     total = config.WORKERS_PER_GPU * gpus
     cpu_total = config.cpu_workers(total)
@@ -430,8 +480,9 @@ async def lifespan(app: FastAPI):
         state.ready = False
         state.pool = None
         state.cpu_pool = None
-        # Stopped together: each lets its running jobs finish first.
-        await asyncio.gather(pool.close(), cpu_pool.close())
+        # Stopped together: each pool lets its running jobs finish first, while
+        # the charges of the requests just ended are settled.
+        await asyncio.gather(pool.close(), cpu_pool.close(), _stop_billing())
 
 
 app = FastAPI(title="TokenRig Inference Server", version="1.0",
@@ -463,6 +514,7 @@ async def health():
         "cpu_pool": cpu_pool,
         "queue_depth": pool["queued"] + cpu_pool["queued"],
         "output_formats": list(config.OUTPUT_FORMATS),
+        "billing": "off" if state.billing_service is None else state.billing_service.status,
     }
 
 
@@ -492,6 +544,29 @@ async def limits(response: Response) -> dict[str, int]:
 # Errors caused by the request itself (bad parameters or upload, a client that
 # went away): logged as warnings; anything else as an error.
 _CLIENT_ERRORS = (InputError, WebSocketDisconnect)
+
+
+# What a client is told when the site refuses its account.
+_ACCOUNT_MESSAGES = {
+    "auth_required": "Sign in to use Rig",
+    "insufficient_credits": "Not enough credits for Rig",
+    "batch_limit": "Your plan does not allow this many samples",
+    "concurrency_limit": "Your plan's limit of requests running at once is reached",
+    "account_suspended": "Your account is suspended",
+}
+
+
+def _access_token(auth) -> Optional[str]:
+    """The access token of a request header's ``auth``, or None without one.
+    The messages never quote the value."""
+    if auth is None:
+        return None
+    if not isinstance(auth, dict):
+        raise InputError("auth must be an object")
+    token = auth.get("access_token")
+    if token is not None and not isinstance(token, str):
+        raise InputError("auth.access_token must be a string")
+    return token
 
 
 def _is_benign_ws_disconnect(exc: BaseException) -> bool:
@@ -530,10 +605,20 @@ class _RequestRecord:
         self.upload_bytes: Optional[int] = None
         self.samples: Optional[int] = None
         self.output_bytes: Optional[int] = None
+        # Billing, all unused while it is off: the header's access token (never
+        # logged or dumped), the charged operation and its reservation.
+        self.billing = state.billing_service
+        self.auth: Optional[str] = None
+        self.operation: Optional[str] = None
+        self.charge: Optional[billing.Charge] = None
+        # Overrides the level the status gives the summary line.
+        self.level: Optional[int] = None
         self.trace = RequestTrace()
         self._trace_token = bind_trace(self.trace)
 
     def fail(self, exc: BaseException) -> None:
+        if self.status == "done":
+            return  # The result was sent: ending the connection cannot undo that.
         if isinstance(exc, (asyncio.CancelledError, GenerationCancelled)):
             status = "cancelled"
         elif _is_benign_ws_disconnect(exc):
@@ -546,11 +631,21 @@ class _RequestRecord:
         # Formatted now, so the record does not keep the failed frames alive.
         self.traceback = "".join(traceback.format_exception(exc)) if self.server_error else None
 
-    def reject(self, message: str) -> None:
+    def reject(self, message: str, level: Optional[int] = None) -> None:
         """A request refused with an error frame (busy, loading, malformed,
-        timed out): a ``rejected`` warning line, never a dump."""
+        timed out, not allowed by billing): a ``rejected`` line, a warning
+        unless *level* says otherwise, never a dump."""
         self.status = "rejected"
         self.error = message
+        self.level = level
+
+    def delivered(self, samples: int, output_bytes: int) -> None:
+        """The result frame was sent, so the user is charged."""
+        self.samples = samples
+        self.output_bytes = output_bytes
+        self.status = "done"
+        if self.charge is not None:
+            self.charge.commit()
 
     @staticmethod
     def _client_address(client) -> str:
@@ -589,11 +684,21 @@ class _RequestRecord:
             parts.append(f"samples={self.samples}")
         if self.output_bytes is not None:
             parts.append(f"output_bytes={self.output_bytes}")
+        if self.billing is None:
+            parts.append("billing=off")
+        elif self.operation is not None:
+            parts.append(f"op={self.operation}")
+            if self.charge is not None:
+                parts += [f"charge={self.charge.id}", f"credits={self.charge.credits}",
+                          f"priority={self.charge.priority}", f"user={self.charge.user_id}",
+                          f"settle={self.charge.outcome}"]
         if self.error:
             parts.append("error=" + json.dumps(self.error, ensure_ascii=False))
         if self.dump_error:
             parts.append("dump_error=" + json.dumps(self.dump_error, ensure_ascii=False))
-        if self.status == "done":
+        if self.level is not None:
+            level = self.level
+        elif self.status == "done":
             level = logging.INFO
         elif self.status == "error" and self.server_error:
             level = logging.ERROR
@@ -604,7 +709,9 @@ class _RequestRecord:
     dump_error: Optional[str] = None
 
     def save(self) -> None:
-        """Write the dump of a failed request, then the single summary line."""
+        """Write the dump of a failed request, release a charge that was not
+        committed, then write the single summary line (once the charge is
+        settled)."""
         unbind_trace(self._trace_token)
         if self.status == "started":
             self.status = "incomplete"
@@ -614,8 +721,13 @@ class _RequestRecord:
                 save_request_dump(self.request_id, self.dump_files())
             except Exception as exc:  # The dump never fails the request.
                 self.dump_error = f"failed to save request dump: {exc}"
-        self.upload = None
-        logger.log(*self.log_line(elapsed))
+        self.upload = self.raw_header = self.auth = None
+        if self.charge is None:
+            logger.log(*self.log_line(elapsed))
+            return
+        # Whatever delivery did not commit is given back.
+        self.charge.release()
+        self.charge.when_settled(lambda: logger.log(*self.log_line(elapsed)))
 
 
 @app.websocket("/ws/generate")
@@ -626,11 +738,17 @@ async def ws_generate(ws: WebSocket):
       client -> <binary: file data>
       client -> {"type": "cancel"}
       server -> {"stage": "queued"|"processing"|"done"|"cancelled"|"error", ...}
-      server -> {"stage": "done", "format": "rig"|"glb", "payload_size": N, ...}
-      server -> <binary: rig payload or GLB>
+      server -> {"stage": "done", "format": "rig"|"glb", "num_samples": n,
+                 "payload_sizes": [N, ...], "payload_size": sum, "seed": ...}
+      server -> <binary: the n rig payloads or GLBs joined in sample order>
 
     ``output`` defaults to ``"rig"``; formats outside ``config.OUTPUT_FORMATS``
     (``"glb"`` unless SKINTOKENS_ENABLE_GLB_OUTPUT=1) are refused before the upload.
+
+    With billing on, the header carries ``"auth": {"access_token": ...}``, the
+    request's cost is reserved before the upload is read, ``done`` adds
+    ``"charge_id"``, and an ``error`` from billing may add ``"code"`` (and
+    ``"busy": true`` when a retry may help).
     """
     request_id = new_request_id()
     record = _RequestRecord(request_id, ws.client)
@@ -642,9 +760,15 @@ async def ws_generate(ws: WebSocket):
     await ws.accept()
     logger.debug("[%s] WebSocket connected client=%s", request_id, record.client_addr)
 
-    async def reject(message: str) -> None:
-        record.reject(message)
-        await ws.send_json({"stage": "error", "message": message})
+    async def reject(message: str, *, code: Optional[str] = None, busy: bool = False,
+                     level: Optional[int] = None) -> None:
+        record.reject(message, level)
+        error = {"stage": "error", "message": message}
+        if code is not None:
+            error["code"] = code
+        if busy:
+            error["busy"] = True
+        await ws.send_json(error)
         await ws.close()
 
     admitted = False
@@ -661,10 +785,14 @@ async def ws_generate(ws: WebSocket):
         req = _parse_text_message(header)
         record.header_valid = True
         # A client of a signed-in user puts its access token in "auth". It is
-        # accepted and not used, and dropped here so that no dump keeps it.
+        # taken out here so that no log or dump keeps it, and used only while
+        # billing is on.
         if "auth" in req:
-            del req["auth"]
+            auth = req.pop("auth")
+            record.raw_header = None  # Dropped even if re-serializing fails.
             record.raw_header = json.dumps(req)
+            if record.billing is not None:
+                record.auth = _access_token(auth)
         logger.debug("[%s] WebSocket generation request received", request_id)
 
         if not state.ready or state.pool is None or state.cpu_pool is None:
@@ -694,6 +822,28 @@ async def ws_generate(ws: WebSocket):
             return
         state.admitted += 1
         admitted = True
+
+        # Reserved before the upload is read and before anything queues.
+        if record.billing is not None:
+            record.operation = "rig"
+            token, record.auth = record.auth, None
+            if not token:
+                await reject(_ACCOUNT_MESSAGES["auth_required"], code="auth_required")
+                return
+            try:
+                record.charge = await record.billing.reserve(
+                    request_id=request_id, access_token=token, operation=record.operation,
+                    batch=params.num_samples)
+            except billing.AccountRefusal as exc:
+                await reject(_ACCOUNT_MESSAGES[exc.code], code=exc.code)
+                return
+            except billing.ConfigurationError:
+                await reject("service unavailable", level=logging.ERROR)
+                return
+            except billing.BillingError:
+                await reject("the billing service is unavailable; retry later",
+                             code="billing_unavailable", busy=True)
+                return
 
         try:
             file_data = await asyncio.wait_for(ws.receive_bytes(), config.UPLOAD_TIMEOUT_SEC)
@@ -733,6 +883,7 @@ async def ws_generate(ws: WebSocket):
         generation_task = asyncio.create_task(_generate(
             file_data, filename, params, request_id, send_progress,
             cancellation=cancellation, queue_callback=send_queue,
+            priority=record.charge.rank if record.charge is not None else 0,
         ))
         del file_data
         receiver_task = asyncio.create_task(
@@ -765,24 +916,30 @@ async def ws_generate(ws: WebSocket):
         results = await generation_task  # list of (payload, meta) tuples
         await outbox.flush()
 
-        for sample_idx, (payload, _meta) in enumerate(results):
-            await ws.send_json({
-                "stage": "done",
-                "sample_index": sample_idx,
-                "num_samples": len(results),
-                "seed": params.seed,
-                "elapsed_sec": round(time.time() - t0, 2),
-                "progress": 100,
-                "request_id": request_id,
-                "format": params.output,
-                "payload_size": len(payload),
-            })
-            await ws.send_bytes(payload)
-            record.output_bytes = (record.output_bytes or 0) + len(payload)
-
-        record.samples = len(results)
-        record.status = "done"
-        await ws.close()
+        # One message and one frame for all samples: a request's result is
+        # delivered entirely or not at all.
+        payloads = [payload for payload, _meta in results]
+        frame = b"".join(payloads)
+        done_message = {
+            "stage": "done",
+            "num_samples": len(payloads),
+            "seed": params.seed,
+            "elapsed_sec": round(time.time() - t0, 2),
+            "progress": 100,
+            "request_id": request_id,
+            "format": params.output,
+            "payload_size": len(frame),
+            "payload_sizes": [len(payload) for payload in payloads],
+        }
+        if record.charge is not None:
+            done_message["charge_id"] = record.charge.id
+        await ws.send_json(done_message)
+        await ws.send_bytes(frame)
+        # Committed before the close: the client closes as soon as it has the
+        # frame, and a failing close must not release a delivered result.
+        record.delivered(len(payloads), len(frame))
+        with suppress(Exception):
+            await ws.close()
 
     except asyncio.CancelledError as e:
         record.fail(e)
@@ -799,20 +956,24 @@ async def ws_generate(ws: WebSocket):
         except Exception:
             pass
     finally:
-        if receiver_task is not None and not receiver_task.done():
-            receiver_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await receiver_task
-        if generation_task is not None and not generation_task.done():
-            if cancellation is not None:
-                cancellation.cancel("WebSocket handler stopped")
-            with suppress(asyncio.CancelledError, GenerationCancelled, Exception):
-                await asyncio.shield(generation_task)
-        if outbox is not None:
-            await outbox.close()
-        if admitted:
-            state.admitted -= 1
-        record.save()
+        try:
+            if receiver_task is not None and not receiver_task.done():
+                receiver_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await receiver_task
+            if generation_task is not None and not generation_task.done():
+                if cancellation is not None:
+                    cancellation.cancel("WebSocket handler stopped")
+                with suppress(asyncio.CancelledError, GenerationCancelled, Exception):
+                    await asyncio.shield(generation_task)
+            if outbox is not None:
+                await outbox.close()
+        finally:
+            # After the generation ended: a cancelled job keeps its user's
+            # concurrency slot until its worker has really stopped it.
+            if admitted:
+                state.admitted -= 1
+            record.save()
 
 
 # --------------------------------------------------------------------------- #

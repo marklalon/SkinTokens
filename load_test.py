@@ -19,6 +19,8 @@ Usage::
     python load_test.py --save-outputs outputs/glbs
     python load_test.py compare baseline.json after.json
 
+It sends no access token, so it is for servers with billing off.
+
 ``--save-outputs DIR`` writes each sample's reconstructed GLB (the rig payload
 added to the input file) to ``DIR`` at the end of the run, naming files
 ``<input>_seed<seed>_s<sample>.glb``. It only works with ``--output-format rig``
@@ -36,6 +38,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import itertools
 import json
 import random
 import statistics
@@ -102,6 +105,12 @@ def _rebuild_glb(file_data: bytes, filename: str):
     return lambda payload: apply_rig(scene, payload)
 
 
+def _split_samples(frame: bytes, sizes: list[int]) -> list[bytes]:
+    """The samples of a result frame whose sizes are *sizes*."""
+    ends = list(itertools.accumulate(sizes))
+    return [frame[end - size:end] for size, end in zip(sizes, ends)]
+
+
 def _saved_output_path(save_dir: str, name: str, seed: int, sample_index: int) -> Path:
     path = Path(save_dir)
     return path / f"{Path(name).stem}_seed{seed}_s{sample_index}.glb"
@@ -126,19 +135,22 @@ async def one_request(server: str, name: str, data: bytes, seed: int, output: st
                 await ws.send(data)
             except websockets.ConnectionClosed:
                 pass  # Refused mid-upload: the error frame is read below.
-            expected, received, size = 1, 0, 0
+            sizes: list[int] = []  # of the samples in the result frame
+            size = 0
             async for raw in ws:
                 now = time.perf_counter() - started
                 if isinstance(raw, bytes):
+                    # One frame holds every sample of the request.
                     hasher.update(raw)
-                    size += len(raw)
-                    received += 1
+                    size = len(raw)
+                    if sum(sizes) != size:
+                        row["error"] = (f"result frame has {size} bytes, but its samples "
+                                        f"add up to {sum(sizes)}")
+                        break
                     if save_dir is not None:
                         frames.append(raw)  # kept only to reconstruct GLBs later
-                    if received >= expected:
-                        row["ok"] = True
-                        break
-                    continue
+                    row["ok"] = True
+                    break
                 message = json.loads(raw)
                 row.setdefault("request_id", message.get("request_id"))
                 stage = message.get("stage")
@@ -146,7 +158,7 @@ async def one_request(server: str, name: str, data: bytes, seed: int, output: st
                     if "wait_sec" not in row and message.get("progress", 0) >= INFERENCE_START_PERCENT:
                         row["wait_sec"] = round(now, 3)
                 elif stage == "done":
-                    expected = int(message.get("num_samples", 1))
+                    sizes = message.get("payload_sizes") or []
                 elif stage in ("error", "cancelled"):
                     row["error"] = message.get("message") or f"server sent {stage}"
                     break
@@ -173,14 +185,14 @@ async def one_request(server: str, name: str, data: bytes, seed: int, output: st
             rebuild = get_rebuild(name)
             Path(save_dir).mkdir(parents=True, exist_ok=True)
             saved: list[str] = []
-            for idx, frame in enumerate(frames):
+            for idx, sample in enumerate(_split_samples(frames[0], sizes)):
                 path = _saved_output_path(save_dir, name, seed, idx)
-                path.write_bytes(rebuild(frame))
+                path.write_bytes(rebuild(sample))
                 saved.append(str(path))
             return saved
         try:
             saved = await asyncio.to_thread(_save)
-            row["num_samples"] = len(frames)
+            row["num_samples"] = len(saved)
             row["output_paths"] = saved
         except Exception as exc:
             # A save failure does not mean the server round trip failed.

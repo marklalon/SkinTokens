@@ -187,8 +187,9 @@ next is parsed and the previous one exported. Each GPU worker has its own copy
 of the model; `SKINTOKENS_WORKERS` (default 1) sets the number of GPU workers
 **on each visible GPU** (pinned round-robin). `SKINTOKENS_CPU_WORKERS`
 (default 0 = twice the GPU workers) sets the number of CPU workers, which load
-no model and see no GPU. A request waiting for a stage queues in FIFO order
-(exports ahead of new parses) and receives `queue_ahead` heartbeats. Each GPU
+no model and see no GPU. A request waiting for a stage queues (exports ahead of
+new parses; then by plan priority when [billing](#accounts-and-credits) is on,
+else in FIFO order) and receives `queue_ahead` heartbeats. Each GPU
 worker holds its own model weights and KV caches; memory use grows with active
 slots and skin decoding. Measure concurrent throughput on your hardware with:
 
@@ -315,16 +316,89 @@ the inverse bind matrices account for mesh placement.
 
 **Protocol.** The request header names the format: `{"filename": ..., "output": "rig"}`.
 `output` defaults to `"rig"`, and `/health` lists the formats the server
-supports in `output_formats`. Each result is a `done` message (`"format":
-"rig"`, `"payload_size": N`) followed by one binary frame. The whole GLB
-(`"output": "glb"`) is served only when the server sets
-`SKINTOKENS_ENABLE_GLB_OUTPUT=1`; any other request is refused before its
-upload.
+supports in `output_formats`. The whole GLB (`"output": "glb"`) is served only
+when the server sets `SKINTOKENS_ENABLE_GLB_OUTPUT=1`; any other request is
+refused before its upload.
 
-Clients of a signed-in MotionCross user send their access token as
-`"auth": {"access_token": …}` in the request header, and as
-`Authorization: Bearer …` on HTTP requests. Both are accepted and not checked
-yet. `auth` is dropped on receipt, so no failure dump keeps it.
+A request's result is one `done` message followed by one binary frame that holds
+all its samples, so it is delivered entirely or not at all:
+
+```
+server -> {"stage": "done", "num_samples": 2, "payload_sizes": [1200, 1350],
+           "payload_size": 2550, "format": "rig", "seed": 7, …}
+server -> <binary: the payloads joined in sample order>
+```
+
+- `payload_sizes` has one entry per sample, in sample order; `payload_size` is
+  their sum and the frame's length.
+- The payloads are joined as they are, without an archive or extra header; each
+  is a complete rig payload (or GLB). Check that the sizes add up to the frame's
+  length, then slice it.
+- A client's message size limit must cover the whole batch (the Python client
+  accepts 1 GiB).
+- Clients written for one frame per sample still work with one sample, but not
+  with more.
+
+### Accounts and Credits
+
+The server can charge requests to [MotionCross](https://github.com/marklalon/MotionCross)
+accounts through the website's charges API. It is off by default.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SKINTOKENS_SITE_URL` | unset | The website's base URL (`http` or `https`, without credentials, query or fragment). |
+| `SKINTOKENS_SERVICE_KEY` | unset | The `rig` backend's service key from the website's `/admin` (shown once). A secret: set it in the environment or a `.env` file, never in the image or the Compose file. |
+| `SKINTOKENS_SITE_TIMEOUT_SEC` | `5` | Timeout of each call to the website (1–60). |
+| `SKINTOKENS_CHARGE_HEARTBEAT_SEC` | `300` | Interval between heartbeats on an open reservation (30–1500); the website lets one expire after 30 minutes. |
+
+With both the URL and the key set, billing is on; with neither, it is off and
+nothing is checked. Setting only one, an invalid value or a key the website
+refuses stops the server at startup. An unreachable website does not. Docker
+Compose passes all four from the host or a `.env` file; from a container, a
+website on the host is `http://host.docker.internal:3000`. Paid plans allow up
+to four samples per request, so a standalone server with billing on needs
+`SKINTOKENS_MAX_NUM_SAMPLES=4` (Compose sets it).
+
+With billing on, `WS /ws/generate` needs `"auth": {"access_token": …}` in the
+request header (the Python client: `--access-token` or
+`SKINTOKENS_ACCESS_TOKEN`). `/health` and `/limits` stay free and unchecked. A
+request is then handled like this:
+
+1. Its cost is **reserved** after it is admitted and before its upload is read.
+   The operation is `rig`, the batch is `num_samples`, and the price is per
+   request. The website checks the token, the plan's limits and the balance.
+2. The reservation is kept open with heartbeats, and its priority orders the
+   request's wait for a worker.
+3. The `done` message adds `"charge_id"`; a client passes it on to the bone-naming
+   requests that follow, which the rig's price covers.
+4. The charge is **committed** once the result frame has been sent, and
+   **released** if the request ends any other way: a refused or late upload, a
+   failure, a cancel, a disconnect or a server shutdown. A connection lost while
+   the frame is on the way is still charged.
+
+A request refused by billing gets an `error` message, and is logged as
+`status=rejected` without a failure dump:
+
+| `code` | Meaning |
+|---|---|
+| `auth_required` | No token, or one that is not (or no longer) valid. |
+| `insufficient_credits` | The account cannot pay for the request. |
+| `batch_limit` | The plan does not allow this `num_samples`. |
+| `concurrency_limit` | The plan's limit of requests running at once is reached. |
+| `account_suspended` | The account is suspended. |
+| `billing_unavailable` | The website cannot be reached; the message also has `"busy": true`. Nothing runs uncharged. |
+
+A website that refuses the server itself (its key or what it sends) gives the
+client only `service unavailable`, and is logged as an error. `/health` reports
+`billing` as `"off"`, `"ok"` or `"unavailable"` (the last call to the website
+failed); it changes neither `status` nor the Docker healthcheck. The request's
+log line ends with `op=rig charge=… credits=… priority=… user=…
+settle=committed|released|failed`, or has `billing=off`. A release that keeps
+failing is left to the website's expiry.
+
+With billing off, a client's `auth` (and an `Authorization` header) is ignored.
+Either way `auth` is taken out on receipt, so no log or failure dump keeps the
+token.
 
 **Request limits.** Before opening the WebSocket, clients can query `GET /limits`.
 The JSON response reports effective integer values using the environment variable
