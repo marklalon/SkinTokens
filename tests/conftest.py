@@ -25,6 +25,15 @@ def _quiet_logs():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_user_limits():
+    """Interruptions recorded by one test never refuse another's requests."""
+    yield
+    serve.interruption_rate = serve.InterruptionLimiter(
+        serve.config.INTERRUPTION_LIMIT, serve.config.INTERRUPTION_WINDOW_SEC)
+    serve.user_admitted.clear()
+
+
+@pytest.fixture(autouse=True)
 def fresh_state():
     serve.state.pool = None
     serve.state.cpu_pool = None

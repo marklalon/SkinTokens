@@ -192,6 +192,8 @@ class StubPool:
     async def submit(self, params, upload, *, cancelled=None, priority=0, **options):
         stage = params.get("stage", "infer")
         self.submissions.append((stage, priority))
+        if options.get("on_start") is not None:  # The real pool calls it when a worker takes the job.
+            await options["on_start"]()
         gate = self.gates.get(stage)
         if gate is not None:
             self.waiting.set()

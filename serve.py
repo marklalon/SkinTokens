@@ -558,9 +558,12 @@ _ACCOUNT_MESSAGES = {
     "batch_limit": "Your plan does not allow this many samples",
     "concurrency_limit": "Your plan's limit of requests running at once is reached",
     "account_suspended": "Your account is suspended",
-    "too_many_interruptions": "Too many cancelled or disconnected requests; try again shortly",
+    "too_many_interruptions": "Too many cancelled, disconnected or failed requests; try again shortly",
+    "too_many_requests": "Too many of your requests are running at once",
 }
 interruption_rate = InterruptionLimiter(config.INTERRUPTION_LIMIT, config.INTERRUPTION_WINDOW_SEC)
+# Requests admitted per user (uploading, queued or running), by user key.
+user_admitted: dict[str, int] = {}
 
 
 def _access_token(auth) -> Optional[str]:
@@ -622,6 +625,10 @@ class _RequestRecord:
         self.level: Optional[int] = None
         # Whether a worker has started the request's job.
         self.worker_started = False
+        # Whether the worker rejected the request's own input.
+        self.input_error = False
+        # The user key whose admitted-request count this request holds.
+        self.user_slot: Optional[str] = None
         self.trace = RequestTrace()
         self._trace_token = bind_trace(self.trace)
 
@@ -635,6 +642,7 @@ class _RequestRecord:
         else:
             status = "error"
         self.status = status
+        self.input_error = isinstance(exc, InputError)
         self.error = f"{type(exc).__name__}: {exc}"
         self.server_error = status == "error" and not isinstance(exc, _CLIENT_ERRORS)
         # Formatted now, so the record does not keep the failed frames alive.
@@ -644,11 +652,9 @@ class _RequestRecord:
         self.worker_started = True
 
     def limit_key(self) -> str:
-        """Whom interruptions count against: the charged user, else the client address."""
-        if self.charge is not None:
-            return f"user:{self.charge.user_id}"
-        host = getattr(self.client, "host", None) or self.client_addr.rpartition(":")[0]
-        return f"ip:{host or 'unknown'}"
+        """Whom the per-user limits count against; only with a charge."""
+        assert self.charge is not None
+        return f"user:{self.charge.user_id}"
 
     def reject(self, message: str, level: Optional[int] = None) -> None:
         """A request refused with an error frame (busy, loading, malformed,
@@ -733,8 +739,16 @@ class _RequestRecord:
         settled)."""
         unbind_trace(self._trace_token)
         # An abnormal interruption: the job started, then the client cancelled
-        # or left before the result was delivered (and so before the charge).
-        if self.worker_started and self.status in ("cancelled", "disconnected"):
+        # or left, or the worker rejected its input, before the result was
+        # delivered (and so before the charge).
+        if self.user_slot is not None:
+            user_admitted[self.user_slot] -= 1
+            if not user_admitted[self.user_slot]:
+                del user_admitted[self.user_slot]
+            self.user_slot = None
+        if self.charge is not None and self.worker_started and (
+                self.status in ("cancelled", "disconnected")
+                or (self.status == "error" and self.input_error)):
             interruption_rate.record(self.limit_key())
         if self.status == "started":
             self.status = "incomplete"
@@ -846,14 +860,6 @@ async def ws_generate(ws: WebSocket):
         state.admitted += 1
         admitted = True
 
-        # Without billing the user is the client address: refuse before the upload.
-        if record.billing is None:
-            wait = interruption_rate.retry_after(record.limit_key())
-            if wait > 0:
-                await reject(f"{_ACCOUNT_MESSAGES['too_many_interruptions']} (in {math.ceil(wait)}s)",
-                             code="too_many_interruptions")
-                return
-
         # Reserved before the upload is read and before anything queues.
         if record.billing is not None:
             record.operation = "rig"
@@ -875,12 +881,17 @@ async def ws_generate(ws: WebSocket):
                 await reject("the billing service is unavailable; retry later",
                              code="billing_unavailable", busy=True)
                 return
-            # The reservation is given back when the request ends.
+            # Refused with the reservation in hand: it is given back when the request ends.
             wait = interruption_rate.retry_after(record.limit_key())
             if wait > 0:
                 await reject(f"{_ACCOUNT_MESSAGES['too_many_interruptions']} (in {math.ceil(wait)}s)",
                              code="too_many_interruptions")
                 return
+            if user_admitted.get(record.limit_key(), 0) >= config.USER_MAX_ADMITTED:
+                await reject(_ACCOUNT_MESSAGES["too_many_requests"], code="too_many_requests")
+                return
+            user_admitted[record.limit_key()] = user_admitted.get(record.limit_key(), 0) + 1
+            record.user_slot = record.limit_key()
 
         try:
             file_data = await asyncio.wait_for(ws.receive_bytes(), config.UPLOAD_TIMEOUT_SEC)

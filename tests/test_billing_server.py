@@ -413,6 +413,30 @@ def test_a_failed_generation_releases(client, site, log, pool, output_root, stag
     assert bool(list(output_root.glob("dump/*/*"))) == dumped
 
 
+def test_failures_on_the_clients_input_count_as_interruptions_but_server_errors_do_not(
+        client, site, pool):
+    pool.errors["infer"] = RuntimeError("boom")
+    for _ in range(serve.config.INTERRUPTION_LIMIT):
+        exchange(client)
+    assert serve.interruption_rate.retry_after("user:user-1") == 0
+    pool.errors["infer"] = InputError("no usable mesh")
+    for _ in range(serve.config.INTERRUPTION_LIMIT):
+        exchange(client)
+    assert serve.interruption_rate.retry_after("user:user-1") > 0
+    pool.errors.clear()
+    message, _ = exchange(client)
+    assert message["stage"] == "error" and message["code"] == "too_many_interruptions"
+
+
+def test_one_user_cannot_hold_more_than_the_admitted_cap(client, site, monkeypatch):
+    monkeypatch.setattr(serve.config, "USER_MAX_ADMITTED", 1)
+    serve.user_admitted["user:user-1"] = 1  # another of the user's requests is running
+    message, _ = exchange(client)
+    assert message["stage"] == "error" and message["code"] == "too_many_requests"
+    assert serve.user_admitted == {"user:user-1": 1}
+    serve.user_admitted.clear()
+
+
 def test_a_cancel_message_releases(client, site, log, pool):
     pool.block("infer")
     with client.websocket_connect("/ws/generate") as ws:
