@@ -102,6 +102,10 @@ UPLOAD_TIMEOUT_SEC = env_int("SKINTOKENS_UPLOAD_TIMEOUT_SEC", 300, 1, 3600)
 # to about (total workers + MAX_QUEUE) * MAX_UPLOAD_MB; further requests are
 # refused.
 MAX_QUEUE = env_int("SKINTOKENS_MAX_QUEUE", 16, 0, 10000)
+# Abnormal interruptions (a started request cancelled or abandoned before its
+# charge) allowed per user (client address without billing) per window.
+INTERRUPTION_LIMIT = env_int("SKINTOKENS_INTERRUPTION_LIMIT", 3, 1, 10000)
+INTERRUPTION_WINDOW_SEC = env_int("SKINTOKENS_INTERRUPTION_WINDOW_SEC", 600, 1, 3600)
 EMPTY_CACHE_AFTER_INFERENCE = env_flag("SKINTOKENS_EMPTY_CACHE_AFTER_INFERENCE", True)
 # Fast decode: SDPA attention + static KV cache + CUDA-graph capture gives ~2x
 # on the autoregressive decoding stage, which dominates wall time.

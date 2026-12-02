@@ -73,6 +73,7 @@ import json
 import os
 import asyncio
 import logging
+import math
 import time
 import traceback
 import uuid
@@ -94,6 +95,7 @@ from pydantic import ValidationError
 from src.errors import GenerationError, InputError
 from src.rig_package.glb_io.limits import InputLimitConfigError, InputLimits
 from src.server import billing, config
+from src.server.interruptions import InterruptionLimiter
 from src.server.config import GenParams, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, SUPPORTED_EXT
 from src.server.pool import WorkerPool
 from src.server.worker import GenerationCancelled
@@ -275,6 +277,7 @@ async def _generate(
     cancellation: Optional[CancellationToken] = None,
     queue_callback=None,
     priority: int = 0,
+    on_worker_start=None,
 ):
     """Run one generation: ``prepare`` on a CPU worker, ``infer`` on a GPU
     worker, ``export`` on a CPU worker, each on the next free one.
@@ -308,6 +311,8 @@ async def _generate(
     async def on_start():
         nonlocal started
         started = time.monotonic()
+        if on_worker_start is not None:
+            on_worker_start()
         logger.debug("[%s] CPU worker acquired after %.2fs", request_id,
                      started - wait_started)
 
@@ -553,7 +558,9 @@ _ACCOUNT_MESSAGES = {
     "batch_limit": "Your plan does not allow this many samples",
     "concurrency_limit": "Your plan's limit of requests running at once is reached",
     "account_suspended": "Your account is suspended",
+    "too_many_interruptions": "Too many cancelled or disconnected requests; try again shortly",
 }
+interruption_rate = InterruptionLimiter(config.INTERRUPTION_LIMIT, config.INTERRUPTION_WINDOW_SEC)
 
 
 def _access_token(auth) -> Optional[str]:
@@ -613,6 +620,8 @@ class _RequestRecord:
         self.charge: Optional[billing.Charge] = None
         # Overrides the level the status gives the summary line.
         self.level: Optional[int] = None
+        # Whether a worker has started the request's job.
+        self.worker_started = False
         self.trace = RequestTrace()
         self._trace_token = bind_trace(self.trace)
 
@@ -630,6 +639,16 @@ class _RequestRecord:
         self.server_error = status == "error" and not isinstance(exc, _CLIENT_ERRORS)
         # Formatted now, so the record does not keep the failed frames alive.
         self.traceback = "".join(traceback.format_exception(exc)) if self.server_error else None
+
+    def worker_started_now(self) -> None:
+        self.worker_started = True
+
+    def limit_key(self) -> str:
+        """Whom interruptions count against: the charged user, else the client address."""
+        if self.charge is not None:
+            return f"user:{self.charge.user_id}"
+        host = getattr(self.client, "host", None) or self.client_addr.rpartition(":")[0]
+        return f"ip:{host or 'unknown'}"
 
     def reject(self, message: str, level: Optional[int] = None) -> None:
         """A request refused with an error frame (busy, loading, malformed,
@@ -713,6 +732,10 @@ class _RequestRecord:
         committed, then write the single summary line (once the charge is
         settled)."""
         unbind_trace(self._trace_token)
+        # An abnormal interruption: the job started, then the client cancelled
+        # or left before the result was delivered (and so before the charge).
+        if self.worker_started and self.status in ("cancelled", "disconnected"):
+            interruption_rate.record(self.limit_key())
         if self.status == "started":
             self.status = "incomplete"
         elapsed = time.monotonic() - self.started
@@ -823,6 +846,14 @@ async def ws_generate(ws: WebSocket):
         state.admitted += 1
         admitted = True
 
+        # Without billing the user is the client address: refuse before the upload.
+        if record.billing is None:
+            wait = interruption_rate.retry_after(record.limit_key())
+            if wait > 0:
+                await reject(f"{_ACCOUNT_MESSAGES['too_many_interruptions']} (in {math.ceil(wait)}s)",
+                             code="too_many_interruptions")
+                return
+
         # Reserved before the upload is read and before anything queues.
         if record.billing is not None:
             record.operation = "rig"
@@ -843,6 +874,12 @@ async def ws_generate(ws: WebSocket):
             except billing.BillingError:
                 await reject("the billing service is unavailable; retry later",
                              code="billing_unavailable", busy=True)
+                return
+            # The reservation is given back when the request ends.
+            wait = interruption_rate.retry_after(record.limit_key())
+            if wait > 0:
+                await reject(f"{_ACCOUNT_MESSAGES['too_many_interruptions']} (in {math.ceil(wait)}s)",
+                             code="too_many_interruptions")
                 return
 
         try:
@@ -884,6 +921,7 @@ async def ws_generate(ws: WebSocket):
             file_data, filename, params, request_id, send_progress,
             cancellation=cancellation, queue_callback=send_queue,
             priority=record.charge.rank if record.charge is not None else 0,
+            on_worker_start=record.worker_started_now,
         ))
         del file_data
         receiver_task = asyncio.create_task(

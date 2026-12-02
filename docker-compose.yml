@@ -43,6 +43,11 @@ services:
       # about (total workers + SKINTOKENS_MAX_QUEUE) * SKINTOKENS_MAX_UPLOAD_MB
       # (total workers = SKINTOKENS_WORKERS times the number of visible GPUs).
       SKINTOKENS_MAX_QUEUE: ${SKINTOKENS_MAX_QUEUE:-64}
+      # Abnormal interruptions (a started request cancelled or abandoned before
+      # its charge) allowed per user (client address without billing) per
+      # window; further requests are refused until the window passes.
+      SKINTOKENS_INTERRUPTION_LIMIT: ${SKINTOKENS_INTERRUPTION_LIMIT:-3}
+      SKINTOKENS_INTERRUPTION_WINDOW_SEC: ${SKINTOKENS_INTERRUPTION_WINDOW_SEC:-600}
       # Time a client has to send its header / its whole upload, in seconds.
       SKINTOKENS_HEADER_TIMEOUT_SEC: ${SKINTOKENS_HEADER_TIMEOUT_SEC:-30}
       SKINTOKENS_UPLOAD_TIMEOUT_SEC: ${SKINTOKENS_UPLOAD_TIMEOUT_SEC:-300}
