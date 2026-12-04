@@ -19,7 +19,7 @@ Usage::
     python load_test.py --save-outputs outputs/glbs
     python load_test.py compare baseline.json after.json
 
-It sends no access token, so it is for servers with billing off.
+It sends no access token, so it is for servers in open access.
 
 ``--save-outputs DIR`` writes each sample's reconstructed GLB (the rig payload
 added to the input file) to ``DIR`` at the end of the run, naming files

@@ -1,3 +1,5 @@
+> **Superseded** by MotionCrossOL `docs/refactor-relay-billing.md`: the site's relay now reserves and settles charges itself and signs every request; this server no longer calls the charges API. Kept for history.
+
 # MotionCrossOL accounts and credits: RigBackend integration plan
 
 Status: **implemented** (2026-12-01). The behaviour is documented in the

@@ -1,9 +1,9 @@
 """Rate limit on abnormal interruptions.
 
 A request that a worker started and that was then cancelled or abandoned by
-its client before its charge was deducted is an abnormal interruption. Starting
+its client before its result was delivered is an abnormal interruption. Starting
 and dropping requests over and over would hold GPU time without paying for it,
-so a key (the user, or the client address while billing is off) that was
+so a key (the user the relay names) that was
 interrupted ``limit`` times within ``window`` seconds is refused until the
 oldest of those leaves the window.
 """

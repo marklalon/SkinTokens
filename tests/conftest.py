@@ -16,13 +16,14 @@ FIXTURE_SPEC = "pool_fixtures:ECHO"
 
 
 @pytest.fixture(autouse=True)
-def _billing_off(monkeypatch):
-    """A billing setup in the developer's shell never reaches a test. Billing is
-    required unless turned off on purpose; tests that want it unset this."""
-    for name in ("SKINTOKENS_SITE_URL", "SKINTOKENS_SERVICE_KEY", "SKINTOKENS_SITE_TIMEOUT_SEC",
-                 "SKINTOKENS_CHARGE_HEARTBEAT_SEC"):
+def _open_access(monkeypatch):
+    """A relay setup in the developer's shell never reaches a test. The relay's
+    signature is required unless access is open on purpose; tests that want it
+    unset this."""
+    for name in ("SKINTOKENS_RELAY_SECRET", "SKINTOKENS_RELAY_MAX_SKEW_SEC", "SKINTOKENS_BILLING",
+                 "SKINTOKENS_SITE_URL", "SKINTOKENS_SERVICE_KEY"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("SKINTOKENS_BILLING", "off")
+    monkeypatch.setenv("SKINTOKENS_ACCESS", "open")
 
 
 @pytest.fixture(autouse=True)

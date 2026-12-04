@@ -9,8 +9,7 @@ services:
     container_name: skintokens
     restart: unless-stopped
     # Allow the request handlers to end, the worker pools to close (30s, plus
-    # termination fallback) and pending charges to settle (10s) before Docker
-    # resorts to SIGKILL.
+    # termination fallback) before Docker resorts to SIGKILL.
     stop_grace_period: 90s
     # All host GPUs: the worker pool pins its workers to the cards
     # round-robin (SKINTOKENS_WORKERS per GPU).
@@ -43,15 +42,15 @@ services:
       # about (total workers + SKINTOKENS_MAX_QUEUE) * SKINTOKENS_MAX_UPLOAD_MB
       # (total workers = SKINTOKENS_WORKERS times the number of visible GPUs).
       # Only requests whose upload has arrived count; ones still uploading are
-      # capped apart, in all and per user (per address without billing).
+      # capped apart, in all and per user (per address in open access).
       SKINTOKENS_MAX_QUEUE: ${SKINTOKENS_MAX_QUEUE:-64}
       SKINTOKENS_MAX_UPLOADING: ${SKINTOKENS_MAX_UPLOADING:-128}
       SKINTOKENS_USER_MAX_UPLOADING: ${SKINTOKENS_USER_MAX_UPLOADING:-2}
       SKINTOKENS_MAX_PENDING_CONNECTIONS: ${SKINTOKENS_MAX_PENDING_CONNECTIONS:-64}
       # Abnormal interruptions (a started request cancelled, abandoned or failed
-      # on its own input before its charge) allowed per user per window; further
-      # requests are refused until the window passes. Per-user limits need
-      # billing: without it there is no user, and they do not apply.
+      # on its own input before its result) allowed per user per window; further
+      # requests are refused until the window passes. Per-user limits need the
+      # relay: in open access there is no user, and they do not apply.
       SKINTOKENS_INTERRUPTION_LIMIT: ${SKINTOKENS_INTERRUPTION_LIMIT:-3}
       SKINTOKENS_INTERRUPTION_WINDOW_SEC: ${SKINTOKENS_INTERRUPTION_WINDOW_SEC:-600}
       # Requests one user may have admitted at once (uploading, queued or running).
@@ -75,21 +74,20 @@ services:
       SKINTOKENS_INPUT_MAX_FACES: ${SKINTOKENS_INPUT_MAX_FACES:-1000000}
       SKINTOKENS_INPUT_MAX_MESH_INSTANCES: ${SKINTOKENS_INPUT_MAX_MESH_INSTANCES:-128}
       SKINTOKENS_INPUT_MAX_PRIMITIVES: ${SKINTOKENS_INPUT_MAX_PRIMITIVES:-256}
-      # MotionCrossOL accounts and credits (README, "Accounts and credits").
-      # Billing is on when both the site URL and its service key are set, and
-      # off when neither is. The key is a secret: set it in the host environment
-      # or a .env file only, never here.
-      # Billing is required: set the site URL and key, or SKINTOKENS_BILLING=off to run
-      # every request free and without sign-in (development and self-hosting only).
-      SKINTOKENS_BILLING: ${SKINTOKENS_BILLING:-}
-      SKINTOKENS_SITE_URL: ${SKINTOKENS_SITE_URL:-}
-      SKINTOKENS_SERVICE_KEY: ${SKINTOKENS_SERVICE_KEY:-}
-      # With billing on, only requests carrying the service key (the site's relay)
-      # get in. Optionally also allow only these addresses (the site's outgoing
-      # ones, comma-separated CIDRs); unset allows any.
+      # MotionCrossOL's relay (README, "Accounts and credits"): only requests
+      # it signed with this secret (the rig backend's key from the site's /admin)
+      # get in; the site bills them itself.
+      # Required: without it the server does not start, unless SKINTOKENS_ACCESS=open
+      # serves every request directly, free and without sign-in (development and
+      # self-hosting only). The secret is a secret: set it in the host environment
+      # or .env only.
+      SKINTOKENS_ACCESS: ${SKINTOKENS_ACCESS:-}
+      SKINTOKENS_RELAY_SECRET: ${SKINTOKENS_RELAY_SECRET:-}
+      # How far the relay's clock may be from this one (both should run NTP).
+      SKINTOKENS_RELAY_MAX_SKEW_SEC: ${SKINTOKENS_RELAY_MAX_SKEW_SEC:-300}
+      # Optionally also allow only these addresses (the site's outgoing ones,
+      # comma-separated CIDRs); unset allows any.
       SKINTOKENS_ALLOWED_IPS: ${SKINTOKENS_ALLOWED_IPS:-}
-      SKINTOKENS_SITE_TIMEOUT_SEC: ${SKINTOKENS_SITE_TIMEOUT_SEC:-}
-      SKINTOKENS_CHARGE_HEARTBEAT_SEC: ${SKINTOKENS_CHARGE_HEARTBEAT_SEC:-}
     volumes:
       - skintokens-outputs:/data/outputs
     working_dir: /workspace/SkinTokens

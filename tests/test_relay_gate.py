@@ -1,15 +1,18 @@
-"""src.server.relay_gate: only MotionCrossOL's relay, with the service key, gets through."""
+"""src/server/relay_gate.py: only requests MotionCrossOL's relay signed get through."""
+import time
+
 import pytest
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from src.server import relay_gate
+from relay_fixtures import signed
 
-KEY = "mcxsk_test-key"
+SECRET = "relay-secret-for-tests-5f1c"
 
 
-def make_app(key=KEY, allowed=None):
+def make_app(secret=SECRET, allowed=None, skew=300):
     app = FastAPI()
 
     @app.get("/health")
@@ -26,7 +29,7 @@ def make_app(key=KEY, allowed=None):
         await ws.send_json(relay_gate.relay_identity(ws))
         await ws.close()
 
-    app.add_middleware(relay_gate.RelayGate, key=lambda: key,
+    app.add_middleware(relay_gate.RelayGate, secret=lambda: secret, max_skew_sec=lambda: skew,
                        allowed_ips=relay_gate.parse_allowed_ips(allowed))
     return app
 
@@ -35,41 +38,80 @@ def client(app, host="203.0.113.5", **kwargs):
     return TestClient(app, client=(host, 50000), **kwargs)
 
 
-RELAY = {"Authorization": f"Bearer {KEY}"}
+def refused_socket(app, path="/ws/job", headers=None, host="203.0.113.5"):
+    with pytest.raises(WebSocketDisconnect) as refused:
+        with client(app, host=host).websocket_connect(path, headers=headers or {}):
+            pass
+    return refused.value.code
 
 
-def test_requests_without_the_service_key_are_refused():
+def test_the_signature_matches_the_sites():
+    # The same vector as MotionCrossOL's tests/unit/relay.test.ts.
+    canonical = relay_gate.canonical_request("GET", "/health", "1", ["", "", "", "", ""])
+    assert canonical == "mcx-relay-v1\nGET\n/health\n1\n\n\n\n\n"
+
+
+def test_unsigned_or_badly_signed_requests_are_refused():
     app = make_app()
-    for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": KEY}):
+    good = signed("GET", "/who", user="u1")
+    for headers in ({}, {"Authorization": f"Bearer {SECRET}"},
+                    signed("GET", "/who", secret="another-secret-0000", user="u1"),
+                    {**good, "X-MCX-User": "u2"},                       # altered identity
+                    signed("GET", "/other", user="u1"),                  # signed for another path
+                    signed("WS", "/who", user="u1"),                     # signed for a socket
+                    {**good, "X-MCX-Signature": "zz"}):
         response = client(app).get("/who", headers=headers)
-        assert response.status_code == 401
+        assert response.status_code == 401, headers
         assert response.json() == {"error": "relay_required"}
-        assert client(app).get("/health", headers=headers).status_code == 401
-        with pytest.raises(WebSocketDisconnect) as refused:
-            with client(app).websocket_connect("/ws/job", headers=headers):
-                pass
-        assert refused.value.code == 1008
+    assert client(app).get("/health").status_code == 401
+    assert refused_socket(app) == 1008
+    assert refused_socket(app, headers=signed("GET", "/ws/job")) == 1008
 
 
-def test_the_relay_gets_through_and_says_who_it_relays_for():
+def test_the_query_is_signed_too():
     app = make_app()
-    headers = {**RELAY, "X-MCX-User": "01a23f34-6e44-7ac3", "X-MCX-Client-IP": "198.51.100.7"}
-    assert client(app).get("/who", headers=headers).json() == {"user": "01a23f34-6e44-7ac3", "client_ip": "198.51.100.7"}
+    assert client(app).get("/who?a=1", headers=signed("GET", "/who?a=1")).status_code == 200
+    assert client(app).get("/who?a=2", headers=signed("GET", "/who?a=1")).status_code == 401
+
+
+def test_a_signature_outside_the_time_window_is_refused():
+    app = make_app(skew=60)
+    assert client(app).get("/who", headers=signed("GET", "/who", now=time.time() - 50)).status_code == 200
+    for offset in (-61, 61):
+        assert client(app).get("/who", headers=signed("GET", "/who", now=time.time() + offset)).status_code == 401
+
+
+def test_the_relay_says_who_it_relays_for():
+    app = make_app()
+    identity = {"user": "01a23f34-6e44-7ac3", "client_ip": "198.51.100.7", "priority": 1,
+                "charge": "0196-c4a1", "credits": 5}
+    assert client(app).get("/who", headers=signed("GET", "/who", **identity)).json() == identity
+    with client(app).websocket_connect("/ws/job", headers=signed("WS", "/ws/job", **identity)) as ws:
+        assert ws.receive_json() == identity
+    # Signed, but not a user id, an address or a number: dropped.
+    odd = {"user": "a b; drop", "client_ip": "not-an-ip", "priority": "-1", "credits": "x"}
+    assert client(app).get("/who", headers=signed("GET", "/who", **odd)).json() == {}
+
+
+def test_a_job_handshake_is_not_accepted_twice():
+    app = make_app()
+    headers = signed("WS", "/ws/job", user="u1", charge="charge-1")
     with client(app).websocket_connect("/ws/job", headers=headers) as ws:
-        assert ws.receive_json() == {"user": "01a23f34-6e44-7ac3", "client_ip": "198.51.100.7"}
-    # What is not a user id or an address is dropped.
-    odd = {**RELAY, "X-MCX-User": "a b; drop", "X-MCX-Client-IP": "not-an-ip"}
-    assert client(app).get("/who", headers=odd).json() == {}
+        assert ws.receive_json()["charge"] == "charge-1"
+    assert refused_socket(app, headers=headers) == 1008
+    # GETs carry no charge and may repeat.
+    get = signed("GET", "/who", user="u1")
+    assert [client(app).get("/who", headers=get).status_code for _ in range(2)] == [200, 200]
 
 
-def test_identity_headers_count_only_with_the_key():
-    app = make_app(key=None)
+def test_identity_headers_count_only_when_signed():
+    app = make_app(secret=None)
     headers = {"X-MCX-User": "someone", "X-MCX-Client-IP": "198.51.100.7"}
     assert client(app).get("/who", headers=headers).json() == {}
 
 
-def test_without_a_key_clients_connect_directly():
-    app = make_app(key=None)
+def test_in_open_mode_clients_connect_directly():
+    app = make_app(secret=None)
     assert client(app).get("/who").status_code == 200
     with client(app).websocket_connect("/ws/job") as ws:
         assert ws.receive_json() == {}
@@ -86,16 +128,14 @@ def test_the_health_check_from_the_host_itself_stays_open():
 @pytest.mark.parametrize("allowed", ["192.0.2.10", "192.0.2.0/24, 2001:db8::/32"])
 def test_only_allowed_addresses_may_connect(allowed):
     app = make_app(allowed=allowed)
-    assert client(app, host="192.0.2.10").get("/who", headers=RELAY).status_code == 200
-    # Even with the key.
-    assert client(app, host="203.0.113.5").get("/who", headers=RELAY).status_code == 403
-    with pytest.raises(WebSocketDisconnect):
-        with client(app, host="203.0.113.5").websocket_connect("/ws/job", headers=RELAY):
-            pass
+    assert client(app, host="192.0.2.10").get("/who", headers=signed("GET", "/who")).status_code == 200
+    # Even signed.
+    assert client(app, host="203.0.113.5").get("/who", headers=signed("GET", "/who")).status_code == 403
+    assert refused_socket(app, headers=signed("WS", "/ws/job")) == 1008
 
 
-def test_allowed_addresses_apply_without_a_key_too():
-    app = make_app(key=None, allowed="192.0.2.10")
+def test_allowed_addresses_apply_in_open_mode_too():
+    app = make_app(secret=None, allowed="192.0.2.10")
     assert client(app, host="192.0.2.10").get("/who").status_code == 200
     assert client(app, host="203.0.113.5").get("/who").status_code == 403
 
@@ -109,3 +149,12 @@ def test_a_bad_allowed_address_fails_startup(value):
 def test_an_empty_allow_list_allows_everyone():
     assert relay_gate.parse_allowed_ips("") is None
     assert relay_gate.parse_allowed_ips(None) is None
+
+
+def test_the_configuration_comes_from_the_environment():
+    config = relay_gate.RelayConfig.from_env("X", {"X_RELAY_SECRET": SECRET, "X_RELAY_MAX_SKEW_SEC": "60"})
+    assert (config.secret, config.max_skew_sec) == (SECRET, 60)
+    assert SECRET not in repr(config)
+    assert relay_gate.RelayConfig.from_env("X", {"X_ACCESS": "open"}).secret is None
+    with pytest.raises(ValueError, match="X_RELAY_SECRET is required"):
+        relay_gate.RelayConfig.from_env("X", {})

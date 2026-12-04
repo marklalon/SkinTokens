@@ -18,8 +18,8 @@ the GPU pool runs ``SKINTOKENS_WORKERS`` workers **on each** visible GPU
 see no GPU (``src/server/stages.py``). So with one GPU worker, the next
 request is parsed while the current one is on the GPU, and the previous one
 is exported meanwhile. A request waits for each stage's free worker (exports
-ahead of new parses; then by its plan's priority when billing is on, else in
-FIFO order) and gets a once-per-second queue heartbeat meanwhile.
+ahead of new parses; then by the priority MotionCrossOL's relay gives it,
+else in FIFO order) and gets a once-per-second queue heartbeat meanwhile.
 
 Clients submit a 3D file (GLB/GLTF) and receive, over WebSocket, a rig payload
 (skeleton and skin only; the client adds it to the file it uploaded, see
@@ -28,9 +28,9 @@ GLB. All samples of a request come in one binary frame, so a result is
 delivered whole or not at all. See ``src/server/pipeline.py`` for the model
 side (and a note on how far results are reproducible).
 
-With billing on (:mod:`src.server.billing`), a request reserves its cost at
-MotionCrossOL before its upload is read, and the charge is committed once the
-result frame has been sent, or else released.
+MotionCrossOL bills the requests in its relay: it reserves a request's cost
+before the request reaches this server, and commits it once it has passed the
+result frame on. The server never calls the site (src/server/relay_gate.py).
 
 Run:
     python serve.py --host 0.0.0.0 --port 8087
@@ -51,29 +51,29 @@ Environment variables:
     SKINTOKENS_MAX_QUEUE      Requests that may wait beyond the ones the workers
                               hold (default 16); more are refused with
                               "server busy". Only requests whose upload has
-                              arrived (and, with billing, been reserved) count
+                              arrived count
     SKINTOKENS_MAX_UPLOADING / SKINTOKENS_USER_MAX_UPLOADING
                               Requests receiving their upload at once (16), and
-                              per user, or per address without billing (2)
+                              per relayed user, or per address in open access (2)
     SKINTOKENS_MAX_PENDING_CONNECTIONS
                               Connections not past their header yet (64)
     SKINTOKENS_HEADER_TIMEOUT_SEC / SKINTOKENS_UPLOAD_TIMEOUT_SEC
                               Time a client has to send its header (30) / file (300)
     SKINTOKENS_MAX_UPLOAD_MB, SKINTOKENS_INPUT_*  Upload size and geometry limits
                               (src/rig_package/glb_io/limits.py)
-    SKINTOKENS_SITE_URL / SKINTOKENS_SERVICE_KEY  MotionCrossOL base URL and this
-                              backend's service key: both set turns billing on,
-                              neither leaves it off. With billing on, only
-                              requests carrying the key (the site's relay) get in
+    SKINTOKENS_RELAY_SECRET   The secret MotionCrossOL's relay signs requests with
+                              (this backend's key in the site's /admin); required
+                              unless SKINTOKENS_ACCESS=open
+    SKINTOKENS_ACCESS         relay (default) or open: no relay, every request
+                              served directly, free and without sign-in
+    SKINTOKENS_RELAY_MAX_SKEW_SEC  How far a signature's time may be from this
+                              server's clock (300)
     SKINTOKENS_ALLOWED_IPS    Addresses / CIDR ranges that may connect (unset: any)
-    SKINTOKENS_SITE_TIMEOUT_SEC / SKINTOKENS_CHARGE_HEARTBEAT_SEC
-                              Per-call timeout for the site (5) / interval of a
-                              reservation's heartbeats (300)
 
-With billing on, only MotionCrossOL's relay gets in: every request must carry
-the service key (src/server/relay_gate.py), and ``SKINTOKENS_ALLOWED_IPS`` can
-also limit the addresses that may connect. With billing off the server has no
-authentication and accepts WebSocket connections from any origin: expose it
+Unless access is open, only MotionCrossOL's relay gets in: every request must
+carry its signature (src/server/relay_gate.py), and ``SKINTOKENS_ALLOWED_IPS``
+can also limit the addresses that may connect. In open access the server has
+no authentication and accepts WebSocket connections from any origin: expose it
 only on a trusted network or behind an authenticating proxy.
 """
 
@@ -103,7 +103,7 @@ from pydantic import ValidationError
 
 from src.errors import GenerationError, InputError
 from src.rig_package.glb_io.limits import InputLimitConfigError, InputLimits
-from src.server import billing, config, relay_gate
+from src.server import config, relay_gate
 from src.server.interruptions import InterruptionLimiter
 from src.server.config import GenParams, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, SUPPORTED_EXT
 from src.server.pool import WorkerPool
@@ -133,15 +133,15 @@ class ServerState:
     loaded_at: float = 0.0
     active_jobs: int = 0
     # Requests whose upload has arrived: running or waiting for a worker.
-    # Capped by ``_admission_limit``. A request still uploading, or whose
-    # token the site has not accepted yet, is not counted: it holds no slot.
+    # Capped by ``_admission_limit``. A request still uploading is not
+    # counted: it holds no slot.
     admitted: int = 0
     # Requests receiving their upload (capped by config.MAX_UPLOADING), and
     # connections that have not sent their header (MAX_PENDING_CONNECTIONS).
     uploading: int = 0
     pending: int = 0
-    # The charges API client, or None while billing is off.
-    billing_service: Optional[billing.Billing] = None
+    # Who may connect (src/server/relay_gate.py), read at startup.
+    relay: Optional[relay_gate.RelayConfig] = None
 
     @property
     def working(self) -> bool:
@@ -431,35 +431,22 @@ def _worker_options() -> dict:
             "cpu_threads": _cpu_threads(), "batch_slots": config.BATCH_SLOTS}
 
 
-async def _start_billing() -> None:
-    """Set billing up from the environment; an invalid setting or a refused
-    service key fails startup."""
-    settings = billing.BillingConfig.from_env()
-    if settings is None:
-        logger.info("Billing is off")
-        return
-    logger.info("Billing is on, site=%s", settings.site_url)
-    service = billing.Billing(settings)
-    await service.start()
-    state.billing_service = service
-
-
-async def _stop_billing() -> None:
-    """Wait (bounded) for pending settles; a second call does nothing."""
-    service, state.billing_service = state.billing_service, None
-    if service is not None:
-        await service.close()
+def _load_relay_config() -> None:
+    """Read who may connect from the environment; an invalid setting, or no
+    secret outside open access, fails startup."""
+    state.relay = relay_gate.RelayConfig.from_env("SKINTOKENS")
+    if state.relay.secret is None:
+        logger.info("Open access (SKINTOKENS_ACCESS=open): clients connect directly, nothing is billed")
+    else:
+        logger.info("Relay access: only requests MotionCrossOL's relay signed are served")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Before the pools, so a bad billing setting fails before any model loads.
-    await _start_billing()
-    try:
-        async with _pools():
-            yield
-    finally:
-        await _stop_billing()
+    # Before the pools, so a bad access setting fails before any model loads.
+    _load_relay_config()
+    async with _pools():
+        yield
 
 
 @asynccontextmanager
@@ -499,9 +486,8 @@ async def _pools():
         state.ready = False
         state.pool = None
         state.cpu_pool = None
-        # Stopped together: each pool lets its running jobs finish first, while
-        # the charges of the requests just ended are settled.
-        await asyncio.gather(pool.close(), cpu_pool.close(), _stop_billing())
+        # Stopped together: each pool lets its running jobs finish first.
+        await asyncio.gather(pool.close(), cpu_pool.close())
 
 
 app = FastAPI(title="TokenRig Inference Server", version="1.0",
@@ -512,11 +498,12 @@ app.add_middleware(
     allow_methods=["GET"],
     allow_headers=["*"],
 )
-# Outermost: with billing on, only MotionCrossOL's relay, which sends the
-# service key, gets through; without it clients connect directly (development).
+# Outermost: only what MotionCrossOL's relay signed gets through; in open
+# access clients connect directly (development and self-hosting).
 app.add_middleware(
     relay_gate.RelayGate,
-    key=lambda: state.billing_service.config.service_key if state.billing_service is not None else None,
+    secret=lambda: state.relay.secret if state.relay is not None else None,
+    max_skew_sec=lambda: state.relay.max_skew_sec if state.relay is not None else 300,
     allowed_ips=config.ALLOWED_IPS,
 )
 
@@ -540,7 +527,6 @@ async def health():
         "cpu_pool": cpu_pool,
         "queue_depth": pool["queued"] + cpu_pool["queued"],
         "output_formats": list(config.OUTPUT_FORMATS),
-        "billing": "off" if state.billing_service is None else state.billing_service.status,
     }
 
 
@@ -572,21 +558,16 @@ async def limits(response: Response) -> dict[str, int]:
 _CLIENT_ERRORS = (InputError, WebSocketDisconnect)
 
 
-# What a client is told when the site refuses its account.
+# What a client is told when the server's own per-user limits refuse it.
 _ACCOUNT_MESSAGES = {
-    "auth_required": "Sign in to use Rig",
-    "insufficient_credits": "Not enough credits for Rig",
-    "batch_limit": "Your plan does not allow this many samples",
-    "concurrency_limit": "Your plan's limit of requests running at once is reached",
-    "account_suspended": "Your account is suspended",
     "too_many_interruptions": "Too many cancelled, disconnected or failed requests; try again shortly",
     "too_many_requests": "Too many of your requests are running at once",
 }
 interruption_rate = InterruptionLimiter(config.INTERRUPTION_LIMIT, config.INTERRUPTION_WINDOW_SEC)
 # Requests accepted per user (uploading, queued or running), by user key.
 user_admitted: dict[str, int] = {}
-# Requests receiving their upload, by uploader: the user with billing on, the
-# client address with billing off.
+# Requests receiving their upload, by uploader: the relayed user, else the
+# client address.
 uploading_by: dict[str, int] = {}
 
 
@@ -605,19 +586,6 @@ def _ws_client(ws: WebSocket):
     """Who the client is: the address MotionCrossOL's relay reports for it
     (src/server/relay_gate.py), else the connection's own."""
     return relay_gate.relay_identity(ws).get("client_ip") or ws.client
-
-
-def _access_token(auth) -> Optional[str]:
-    """The access token of a request header's ``auth``, or None without one.
-    The messages never quote the value."""
-    if auth is None:
-        return None
-    if not isinstance(auth, dict):
-        raise InputError("auth must be an object")
-    token = auth.get("access_token")
-    if token is not None and not isinstance(token, str):
-        raise InputError("auth.access_token must be a string")
-    return token
 
 
 def _is_benign_ws_disconnect(exc: BaseException) -> bool:
@@ -639,7 +607,7 @@ class _RequestRecord:
     starts.
     """
 
-    def __init__(self, request_id: str, client) -> None:
+    def __init__(self, request_id: str, client, relay: Optional[dict] = None) -> None:
         self.request_id = request_id
         self.client = client
         self.client_addr = self._client_address(client)
@@ -656,12 +624,17 @@ class _RequestRecord:
         self.upload_bytes: Optional[int] = None
         self.samples: Optional[int] = None
         self.output_bytes: Optional[int] = None
-        # Billing, all unused while it is off: the header's access token (never
-        # logged or dumped), the charged operation and its reservation.
-        self.billing = state.billing_service
-        self.auth: Optional[str] = None
+        # What the relay said about the request (src/server/relay_gate.py),
+        # all absent in open access: the user, the queue priority, and the
+        # site's charge and credits, which only the log uses. The site settles
+        # the charge itself once it has passed the result on.
+        relay = relay or {}
+        self.relayed = bool(relay)
+        self.user: Optional[str] = relay.get("user")
+        self.priority: int = relay.get("priority", 0)
+        self.charge_id: Optional[str] = relay.get("charge")
+        self.credits: Optional[int] = relay.get("credits")
         self.operation: Optional[str] = None
-        self.charge: Optional[billing.Charge] = None
         # Overrides the level the status gives the summary line.
         self.level: Optional[int] = None
         # Whether a worker has started the request's job.
@@ -692,26 +665,24 @@ class _RequestRecord:
     def worker_started_now(self) -> None:
         self.worker_started = True
 
-    def limit_key(self) -> str:
-        """Whom the per-user limits count against; only with a charge."""
-        assert self.charge is not None
-        return f"user:{self.charge.user_id}"
+    def limit_key(self) -> Optional[str]:
+        """Whom the per-user limits count against: the relayed user, if any."""
+        return f"user:{self.user}" if self.user is not None else None
 
     def reject(self, message: str, level: Optional[int] = None) -> None:
         """A request refused with an error frame (busy, loading, malformed,
-        timed out, not allowed by billing): a ``rejected`` line, a warning
+        timed out, over a per-user limit): a ``rejected`` line, a warning
         unless *level* says otherwise, never a dump."""
         self.status = "rejected"
         self.error = message
         self.level = level
 
     def delivered(self, samples: int, output_bytes: int) -> None:
-        """The result frame was sent, so the user is charged."""
+        """The result frame was sent. The relay charges for it once it has
+        passed it on."""
         self.samples = samples
         self.output_bytes = output_bytes
         self.status = "done"
-        if self.charge is not None:
-            self.charge.commit()
 
     @staticmethod
     def _client_address(client) -> str:
@@ -750,14 +721,16 @@ class _RequestRecord:
             parts.append(f"samples={self.samples}")
         if self.output_bytes is not None:
             parts.append(f"output_bytes={self.output_bytes}")
-        if self.billing is None:
-            parts.append("billing=off")
-        elif self.operation is not None:
-            parts.append(f"op={self.operation}")
-            if self.charge is not None:
-                parts += [f"charge={self.charge.id}", f"credits={self.charge.credits}",
-                          f"priority={self.charge.priority}", f"user={self.charge.user_id}",
-                          f"settle={self.charge.outcome}"]
+        if not self.relayed:
+            parts.append("access=open")
+        else:
+            if self.operation is not None:
+                parts.append(f"op={self.operation}")
+            if self.charge_id is not None:
+                parts += [f"charge={self.charge_id}", f"credits={self.credits}"]
+            parts.append(f"priority={self.priority}")
+            if self.user is not None:
+                parts.append(f"user={self.user}")
         if self.error:
             parts.append("error=" + json.dumps(self.error, ensure_ascii=False))
         if self.dump_error:
@@ -775,19 +748,17 @@ class _RequestRecord:
     dump_error: Optional[str] = None
 
     def save(self) -> None:
-        """Write the dump of a failed request, release a charge that was not
-        committed, then write the single summary line (once the charge is
-        settled)."""
+        """Write the dump of a failed request, then the single summary line."""
         unbind_trace(self._trace_token)
         # An abnormal interruption: the job started, then the client cancelled
         # or left, or the worker rejected its input, before the result was
-        # delivered (and so before the charge).
+        # delivered.
         if self.user_slot is not None:
             user_admitted[self.user_slot] -= 1
             if not user_admitted[self.user_slot]:
                 del user_admitted[self.user_slot]
             self.user_slot = None
-        if self.charge is not None and self.worker_started and (
+        if self.user is not None and self.worker_started and (
                 self.status in ("cancelled", "disconnected")
                 or (self.status == "error" and self.input_error)):
             interruption_rate.record(self.limit_key())
@@ -799,13 +770,8 @@ class _RequestRecord:
                 save_request_dump(self.request_id, self.dump_files())
             except Exception as exc:  # The dump never fails the request.
                 self.dump_error = f"failed to save request dump: {exc}"
-        self.upload = self.raw_header = self.auth = None
-        if self.charge is None:
-            logger.log(*self.log_line(elapsed))
-            return
-        # Whatever delivery did not commit is given back.
-        self.charge.release()
-        self.charge.when_settled(lambda: logger.log(*self.log_line(elapsed)))
+        self.upload = self.raw_header = None
+        logger.log(*self.log_line(elapsed))
 
 
 @app.websocket("/ws/generate")
@@ -823,13 +789,13 @@ async def ws_generate(ws: WebSocket):
     ``output`` defaults to ``"rig"``; formats outside ``config.OUTPUT_FORMATS``
     (``"glb"`` unless SKINTOKENS_ENABLE_GLB_OUTPUT=1) are refused before the upload.
 
-    With billing on, the header carries ``"auth": {"access_token": ...}``, the
-    request's cost is reserved before the upload is read, ``done`` adds
-    ``"charge_id"``, and an ``error`` from billing may add ``"code"`` (and
-    ``"busy": true`` when a retry may help).
+    Behind MotionCrossOL's relay, which has reserved the request's cost and
+    signed the handshake, the request queues at the relayed priority, and the
+    per-user limits may refuse it with an ``error`` that adds ``"code"``. An
+    error that a retry may help adds ``"busy": true``.
     """
     request_id = new_request_id()
-    record = _RequestRecord(request_id, _ws_client(ws))
+    record = _RequestRecord(request_id, _ws_client(ws), relay_gate.relay_identity(ws))
     cancellation = None
     generation_task = None
     receiver_task = None
@@ -880,15 +846,13 @@ async def ws_generate(ws: WebSocket):
         record.raw_header = header
         req = _parse_text_message(header)
         record.header_valid = True
-        # A client of a signed-in user puts its access token in "auth". It is
-        # taken out here so that no log or dump keeps it, and used only while
-        # billing is on.
+        # The relay passes the header on without the client's access token. A
+        # client that connects directly may still send one in "auth": it is
+        # taken out here, unread, so that no log or dump keeps it.
         if "auth" in req:
-            auth = req.pop("auth")
+            req.pop("auth")
             record.raw_header = None  # Dropped even if re-serializing fails.
             record.raw_header = json.dumps(req)
-            if record.billing is not None:
-                record.auth = _access_token(auth)
         logger.debug("[%s] WebSocket generation request received", request_id)
 
         if not state.ready or state.pool is None or state.cpu_pool is None:
@@ -913,54 +877,37 @@ async def ws_generate(ws: WebSocket):
 
         # Every admitted request holds its upload in this process until a
         # worker takes it, so their number is capped. Room is checked here,
-        # before the site is asked, but a slot is taken only once the upload
-        # has arrived: a refused token or a slow upload holds none.
+        # but a slot is taken only once the upload has arrived: a slow upload
+        # holds none.
         if state.admitted >= _admission_limit():
             await reject(f"server busy: {state.admitted} requests running or queued; retry later",
                          busy=True)
             return
 
-        # Reserved before the upload is read and before anything queues.
-        if record.billing is not None:
-            record.operation = "rig"
-            token, record.auth = record.auth, None
-            if not token:
-                await reject(_ACCOUNT_MESSAGES["auth_required"], code="auth_required")
-                return
-            try:
-                record.charge = await record.billing.reserve(
-                    request_id=request_id, access_token=token, operation=record.operation,
-                    batch=params.num_samples)
-            except billing.AccountRefusal as exc:
-                await reject(_ACCOUNT_MESSAGES[exc.code], code=exc.code)
-                return
-            except billing.ConfigurationError:
-                await reject("service unavailable", level=logging.ERROR)
-                return
-            except billing.BillingError:
-                await reject("the billing service is unavailable; retry later",
-                             code="billing_unavailable", busy=True)
-                return
-            # Refused with the reservation in hand: it is given back when the request ends.
-            wait = interruption_rate.retry_after(record.limit_key())
+        # The per-user guards, for a relayed user: the site has reserved the
+        # cost; these keep one user from holding GPU time. A refusal ends the
+        # request, and the relay releases its charge.
+        record.operation = "rig"
+        user_key = record.limit_key()
+        if user_key is not None:
+            wait = interruption_rate.retry_after(user_key)
             if wait > 0:
                 await reject(f"{_ACCOUNT_MESSAGES['too_many_interruptions']} (in {math.ceil(wait)}s)",
                              code="too_many_interruptions")
                 return
-            if user_admitted.get(record.limit_key(), 0) >= config.USER_MAX_ADMITTED:
+            if user_admitted.get(user_key, 0) >= config.USER_MAX_ADMITTED:
                 await reject(_ACCOUNT_MESSAGES["too_many_requests"], code="too_many_requests")
                 return
-            user_admitted[record.limit_key()] = user_admitted.get(record.limit_key(), 0) + 1
-            record.user_slot = record.limit_key()
+            user_admitted[user_key] = user_admitted.get(user_key, 0) + 1
+            record.user_slot = user_key
 
         # Uploads are capped apart from the queue, in all and per uploader.
-        uploader = (record.limit_key() if record.charge is not None
-                    else f"addr:{_client_host(_ws_client(ws))}")
+        uploader = user_key or f"addr:{_client_host(_ws_client(ws))}"
         if state.uploading >= config.MAX_UPLOADING:
             await reject("server busy: too many uploads in progress; retry later", busy=True)
             return
         if uploading_by.get(uploader, 0) >= config.USER_MAX_UPLOADING:
-            if record.charge is not None:
+            if user_key is not None:
                 await reject(_ACCOUNT_MESSAGES["too_many_requests"], code="too_many_requests")
             else:
                 await reject("server busy: too many uploads from this client; retry later", busy=True)
@@ -1014,7 +961,7 @@ async def ws_generate(ws: WebSocket):
         generation_task = asyncio.create_task(_generate(
             file_data, filename, params, request_id, send_progress,
             cancellation=cancellation, queue_callback=send_queue,
-            priority=record.charge.rank if record.charge is not None else 0,
+            priority=record.priority,
             on_worker_start=record.worker_started_now,
         ))
         del file_data
@@ -1063,12 +1010,10 @@ async def ws_generate(ws: WebSocket):
             "payload_size": len(frame),
             "payload_sizes": [len(payload) for payload in payloads],
         }
-        if record.charge is not None:
-            done_message["charge_id"] = record.charge.id
         await ws.send_json(done_message)
         await ws.send_bytes(frame)
-        # Committed before the close: the client closes as soon as it has the
-        # frame, and a failing close must not release a delivered result.
+        # Recorded before the close: the client closes as soon as it has the
+        # frame, and a failing close does not undo a delivered result.
         record.delivered(len(payloads), len(frame))
         with suppress(Exception):
             await ws.close()

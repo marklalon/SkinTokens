@@ -105,17 +105,18 @@ UPLOAD_TIMEOUT_SEC = env_int("SKINTOKENS_UPLOAD_TIMEOUT_SEC", 300, 1, 3600)
 # refused.
 MAX_QUEUE = env_int("SKINTOKENS_MAX_QUEUE", 16, 0, 10000)
 # Requests receiving their upload at once (they hold no queue slot meanwhile),
-# of those per user (per client address with billing off), and connections
+# of those per relayed user (per client address in open access), and connections
 # that have not sent their header yet.
 MAX_UPLOADING = env_int("SKINTOKENS_MAX_UPLOADING", 16, 1, 10000)
 USER_MAX_UPLOADING = env_int("SKINTOKENS_USER_MAX_UPLOADING", 2, 1, 10000)
 MAX_PENDING_CONNECTIONS = env_int("SKINTOKENS_MAX_PENDING_CONNECTIONS", 64, 1, 100000)
 # The addresses that may connect at all (MotionCrossOL's outgoing addresses);
-# unset, any. With billing on, requests must also carry the service key
-# (src/server/relay_gate.py).
+# unset, any. Unless SKINTOKENS_ACCESS=open, requests must also be signed by
+# the relay (src/server/relay_gate.py).
 ALLOWED_IPS = parse_allowed_ips(os.environ.get("SKINTOKENS_ALLOWED_IPS"), "SKINTOKENS_ALLOWED_IPS")
 # Abnormal interruptions (a started request cancelled or abandoned before its
-# charge) allowed per user per window; per-user limits need billing.
+# result was delivered) allowed per user per window; per-user limits need the
+# relay, which names the user.
 INTERRUPTION_LIMIT = env_int("SKINTOKENS_INTERRUPTION_LIMIT", 3, 1, 10000)
 INTERRUPTION_WINDOW_SEC = env_int("SKINTOKENS_INTERRUPTION_WINDOW_SEC", 600, 1, 3600)
 # Requests one user may have accepted at once (uploading, queued or running).

@@ -188,7 +188,7 @@ of the model; `SKINTOKENS_WORKERS` (default 1) sets the number of GPU workers
 **on each visible GPU** (pinned round-robin). `SKINTOKENS_CPU_WORKERS`
 (default 0 = twice the GPU workers) sets the number of CPU workers, which load
 no model and see no GPU. A request waiting for a stage queues (exports ahead of
-new parses; then by plan priority when [billing](#accounts-and-credits) is on,
+new parses; then by the priority [the relay](#accounts-and-credits) gives it,
 else in FIFO order) and receives `queue_ahead` heartbeats. Each GPU
 worker holds its own model weights and KV caches; memory use grows with active
 slots and skin decoding. Measure concurrent throughput on your hardware with:
@@ -341,83 +341,72 @@ server -> <binary: the payloads joined in sample order>
 
 ### Accounts and Credits
 
-The server can charge requests to [MotionCross](https://github.com/marklalon/MotionCross)
-accounts through the website's charges API. It is off by default.
+MotionCrossOL bills the jobs in its relay (MotionCrossOL
+`docs/refactor-relay-billing.md`): it reserves a request's cost in its own
+ledger before the request reaches this server, keeps the reservation alive
+while it runs, commits it once it has passed the result on, and releases it
+otherwise. The server makes no call to the site and checks no token; it only
+verifies that a request came from the relay, and applies the queue priority and
+the per-user limits the relay's headers give it.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SKINTOKENS_BILLING` | `on` | `off` runs without billing: every request free and without sign-in (development and self-hosting only). Otherwise the site URL and key are required, and the server does not start without them. |
-| `SKINTOKENS_SITE_URL` | unset | The website's base URL (`http` or `https`, without credentials, query or fragment). |
-| `SKINTOKENS_SERVICE_KEY` | unset | The `rig` backend's service key from the website's `/admin` (shown once), used both ways: the server calls the website with it, and accepts only requests that carry it (see below). A secret: set it in the environment or a `.env` file, never in the image or the Compose file. |
-| `SKINTOKENS_ALLOWED_IPS` | unset | Addresses and CIDR ranges that may connect at all (comma- or space-separated), e.g. the website's outgoing addresses; unset, any. Applies with billing on or off; an invalid entry stops the server at startup. |
-| `SKINTOKENS_SITE_TIMEOUT_SEC` | `5` | Timeout of each call to the website (1–60). |
-| `SKINTOKENS_CHARGE_HEARTBEAT_SEC` | `300` | Interval between heartbeats on an open reservation (30–1500); the website lets one expire after 30 minutes. |
+| `SKINTOKENS_ACCESS` | `relay` | `open` serves every request directly, free and without sign-in (development and self-hosting only). |
+| `SKINTOKENS_RELAY_SECRET` | unset | The `rig` backend's key from the website's `/admin` (shown once), which the relay signs its requests with; at least 16 characters. A secret: set it in the environment or a `.env` file, never in the image or the Compose file. The old `SKINTOKENS_SERVICE_KEY` value works as it. |
+| `SKINTOKENS_RELAY_MAX_SKEW_SEC` | `300` | How far a signature's time may be from this server's clock (30–3600). Run NTP on both sides. |
+| `SKINTOKENS_ALLOWED_IPS` | unset | Addresses and CIDR ranges that may connect at all (comma- or space-separated), e.g. the website's outgoing addresses; unset, any. Applies in either mode; an invalid entry stops the server at startup. |
 
-With both the URL and the key set, billing is on; with neither, it is off and
-nothing is checked. Setting only one, an invalid value or a key the website
-refuses stops the server at startup. An unreachable website does not. Docker
-Compose passes all four from the host or a `.env` file; from a container, a
-website on the host is `http://host.docker.internal:3000`. Paid plans allow up
-to four samples per request, so a standalone server with billing on needs
-`SKINTOKENS_MAX_NUM_SAMPLES=4` (Compose sets it).
+The server starts only with `SKINTOKENS_RELAY_SECRET`, or with
+`SKINTOKENS_ACCESS=open` and no secret; both, neither, or an invalid value
+stops it at startup. The settings of the old charges API
+(`SKINTOKENS_BILLING`, `SKINTOKENS_SITE_URL`, `SKINTOKENS_SERVICE_KEY`,
+`SKINTOKENS_SITE_TIMEOUT_SEC`, `SKINTOKENS_CHARGE_HEARTBEAT_SEC`) are no longer
+read; a warning names any still set. Paid plans allow up to four samples per
+request, so a standalone server needs `SKINTOKENS_MAX_NUM_SAMPLES=4` (Compose
+sets it).
 
-With billing on, clients never reach the server directly: the website relays
-their requests (MotionCrossOL `docs/plan.md` 9.6) after checking who is asking,
-with `Authorization: Bearer <SKINTOKENS_SERVICE_KEY>` on every request, the
-WebSocket handshake included. Anything without the key is refused before it
-reaches an endpoint (HTTP 401 `{"error":"relay_required"}`; a WebSocket
-handshake gets HTTP 403), except `GET /health` from the server's own host, for
-the container's health check. The relay's `X-MCX-User` and `X-MCX-Client-IP`
-headers (whom it relays for) are read only from requests with the key; the log
-and the per-address upload limit then use the relayed address.
+Unless access is open, clients never reach the server directly: the website
+relays their requests after checking who is asking, and signs each, the
+WebSocket handshake included:
+
+| Header | Value |
+|---|---|
+| `X-MCX-Time` | Unix seconds |
+| `X-MCX-User` | The site's user id |
+| `X-MCX-Client-IP` | The client's address as the site resolved it |
+| `X-MCX-Priority` | The request's queue rank, higher first (jobs) |
+| `X-MCX-Charge` | The site's charge id, for the log (jobs) |
+| `X-MCX-Credits` | The credits reserved, for the log (jobs) |
+| `X-MCX-Signature` | Hex HMAC-SHA256 of the canonical string with `SKINTOKENS_RELAY_SECRET` |
+
+The canonical string joins with a newline: `mcx-relay-v1`, the method (`GET`,
+or `WS` for a handshake), the path with its query, then the time and the other
+headers in the order above, an absent one as empty. A request without a valid
+signature, or signed more than `SKINTOKENS_RELAY_MAX_SKEW_SEC` from this
+server's clock, is refused before it reaches an endpoint (HTTP 401
+`{"error":"relay_required"}`; a WebSocket handshake gets HTTP 403). So is a
+job handshake whose `X-MCX-Charge` was already seen within the window: one
+reservation runs one job. Only `GET /health` from the server's own host (the
+container's health check) needs no signature. The `X-MCX-*` values are read
+only from a verified request: the log and the per-address upload limit then
+use the relayed address, and the per-user limits count per relayed user.
 `SKINTOKENS_ALLOWED_IPS` can also restrict the addresses that may connect (or
 use a firewall); behind a TLS proxy on the same host, set `FORWARDED_ALLOW_IPS`
 so that uvicorn takes the client from `X-Forwarded-For`. When the website and
-the server are in different regions, serve the server over HTTPS. With billing
-off, clients connect directly (development).
+the server are in different regions, serve the server over HTTPS. With
+`SKINTOKENS_ACCESS=open`, clients connect directly (development) and `X-MCX-*`
+headers are ignored.
 
-`WS /ws/generate` then needs `"auth": {"access_token": …}` in the request
-header, which the website passes on (the Python client: `--server
-https://<site>/relay/rig` with `--access-token` or `SKINTOKENS_ACCESS_TOKEN`).
-`/health` and `/limits` stay free. A request is then handled like this:
-
-1. Its cost is **reserved** before its upload is read. It is checked against
-   the server's capacity first, but takes a slot only once its upload has
-   arrived, so a token the site refuses (or is slow to accept) holds none.
-   The operation is `rig`, the batch is `num_samples`, and the price is per
-   request. The website checks the token, the plan's limits and the balance.
-2. The reservation is kept open with heartbeats, and its priority orders the
-   request's wait for a worker.
-3. The `done` message adds `"charge_id"`; a client passes it on to the bone-naming
-   requests that follow, which the rig's price covers.
-4. The charge is **committed** once the result frame has been sent, and
-   **released** if the request ends any other way: a refused or late upload, a
-   failure, a cancel, a disconnect or a server shutdown. A connection lost while
-   the frame is on the way is still charged.
-
-A request refused by billing gets an `error` message, and is logged as
-`status=rejected` without a failure dump:
-
-| `code` | Meaning |
-|---|---|
-| `auth_required` | No token, or one that is not (or no longer) valid. |
-| `insufficient_credits` | The account cannot pay for the request. |
-| `batch_limit` | The plan does not allow this `num_samples`. |
-| `concurrency_limit` | The plan's limit of requests running at once is reached. |
-| `account_suspended` | The account is suspended. |
-| `billing_unavailable` | The website cannot be reached; the message also has `"busy": true`. Nothing runs uncharged. |
-
-A website that refuses the server itself (its key or what it sends) gives the
-client only `service unavailable`, and is logged as an error. `/health` reports
-`billing` as `"off"`, `"ok"` or `"unavailable"` (the last call to the website
-failed); it changes neither `status` nor the Docker healthcheck. The request's
-log line ends with `op=rig charge=… credits=… priority=… user=…
-settle=committed|released|failed`, or has `billing=off`. A release that keeps
-failing is left to the website's expiry.
-
-With billing off, a client's `auth` (and an `Authorization` header) is ignored.
-Either way `auth` is taken out on receipt, so no log or failure dump keeps the
-token.
+The relay charges `WS /ws/generate` as operation `rig` with batch
+`num_samples`, and commits once it has passed on the result frame that follows
+`done`; an `error` or `cancelled` message, or any other end, releases it.
+Refusals of the account (`auth_required`, `insufficient_credits`,
+`batch_limit`, `concurrency_limit`, `rate_limited`, `account_suspended`) come
+from the relay before the server hears of the request. The relay passes the
+header on without the client's access token; a direct client's `auth` is taken
+out on receipt, unread, so no log or failure dump keeps it. The request's log
+line ends with `op=rig charge=… credits=… priority=… user=…`, or has
+`access=open`.
 
 **Request limits.** Before opening the WebSocket, clients can query `GET /limits`.
 The JSON response reports effective integer values using the environment variable
@@ -431,7 +420,7 @@ current admission status and total admission capacity (`max_admitted`).
 Only requests whose upload has arrived count against it: a request still
 uploading holds an upload slot instead, at most `SKINTOKENS_MAX_UPLOADING`
 (default 16) in all and `SKINTOKENS_USER_MAX_UPLOADING` (2) per user, or per
-client address with billing off. At most `SKINTOKENS_MAX_PENDING_CONNECTIONS`
+client address in open access. At most `SKINTOKENS_MAX_PENDING_CONNECTIONS`
 (64) connections may be waiting to send their header. Refusals by these limits
 are `server busy` errors with `"busy": true`, except a user over their own upload
 limit, who gets `code` `too_many_requests`.

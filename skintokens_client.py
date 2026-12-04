@@ -4,8 +4,9 @@ Example:
     python skintokens_client.py --input assets/character.glb --output out.glb
     python skintokens_client.py --input model.glb --server 127.0.0.1:8087
 
-A server with billing on needs a signed-in MotionCross user's access token:
-``--access-token``, or the ``SKINTOKENS_ACCESS_TOKEN`` environment variable.
+Through MotionCrossOL's relay (``--server https://<site>/relay/rig``) it needs a
+signed-in MotionCross user's access token: ``--access-token``, or the
+``SKINTOKENS_ACCESS_TOKEN`` environment variable.
 
 By default the server sends a rig payload (skeleton and skin only, several
 times smaller than a GLB) and this client adds it to the input file: the output
@@ -307,8 +308,6 @@ async def _run(args) -> None:
                         progress.finish()
                         if message.get("seed") is not None:
                             print(f"[client] seed {message['seed']} (pass --seed to reproduce)")
-                        if message.get("charge_id"):
-                            print(f"[client] charge {message['charge_id']}")
                         # The result frame with every sample follows the done message
                         continue
                     elif stage == "cancelled":
@@ -358,8 +357,8 @@ def main() -> None:
                              "--no-auto-ground keeps the model in place; needs --output-format rig, "
                              "as the server's GLB is always grounded)")
     parser.add_argument("--access-token", default=os.environ.get("SKINTOKENS_ACCESS_TOKEN"),
-                        help="Access token of a signed-in MotionCross user, needed by a server "
-                             "with billing on (default: SKINTOKENS_ACCESS_TOKEN)")
+                        help="Access token of a signed-in MotionCross user, needed through the "
+                             "site's relay (default: SKINTOKENS_ACCESS_TOKEN)")
     parser.add_argument("--timeout", type=int, default=30, help="Connection timeout seconds")
     args = parser.parse_args()
     if not args.auto_ground and args.output_format == "glb":
