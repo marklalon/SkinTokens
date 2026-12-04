@@ -346,6 +346,7 @@ accounts through the website's charges API. It is off by default.
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `SKINTOKENS_BILLING` | `on` | `off` runs without billing: every request free and without sign-in (development and self-hosting only). Otherwise the site URL and key are required, and the server does not start without them. |
 | `SKINTOKENS_SITE_URL` | unset | The website's base URL (`http` or `https`, without credentials, query or fragment). |
 | `SKINTOKENS_SERVICE_KEY` | unset | The `rig` backend's service key from the website's `/admin` (shown once). A secret: set it in the environment or a `.env` file, never in the image or the Compose file. |
 | `SKINTOKENS_SITE_TIMEOUT_SEC` | `5` | Timeout of each call to the website (1–60). |

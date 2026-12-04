@@ -71,9 +71,27 @@ def at_level(log, level):
 URL = {"SKINTOKENS_SITE_URL": "https://site.example/", "SKINTOKENS_SERVICE_KEY": "key"}
 
 
-def test_billing_is_off_without_a_site_and_key():
-    assert billing.BillingConfig.from_env({}) is None
-    assert billing.BillingConfig.from_env({"SKINTOKENS_SITE_URL": "", "SKINTOKENS_SERVICE_KEY": " "}) is None
+def test_billing_is_required_unless_turned_off():
+    with pytest.raises(ValueError, match="billing is required"):
+        billing.BillingConfig.from_env({})
+    with pytest.raises(ValueError, match="billing is required"):
+        billing.BillingConfig.from_env({"SKINTOKENS_SITE_URL": "", "SKINTOKENS_SERVICE_KEY": " "})
+    assert billing.BillingConfig.from_env({"SKINTOKENS_BILLING": "off"}) is None
+    assert billing.BillingConfig.from_env({"SKINTOKENS_BILLING": " OFF ", "SKINTOKENS_SITE_URL": ""}) is None
+
+
+@pytest.mark.parametrize("env", [{**URL, "SKINTOKENS_BILLING": "off"},
+                                 {"SKINTOKENS_SERVICE_KEY": "key", "SKINTOKENS_BILLING": "off"}])
+def test_billing_off_with_a_site_or_key_is_refused(env):
+    with pytest.raises(ValueError, match="conflicts") as error:
+        billing.BillingConfig.from_env(env)
+    assert "key" not in str(error.value).replace("SERVICE_KEY", "")
+
+
+def test_billing_takes_only_on_or_off():
+    with pytest.raises(ValueError, match="on or off"):
+        billing.BillingConfig.from_env({**URL, "SKINTOKENS_BILLING": "maybe"})
+    assert billing.BillingConfig.from_env({**URL, "SKINTOKENS_BILLING": "on"}) is not None
 
 
 def test_configuration_from_the_environment():

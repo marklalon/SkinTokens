@@ -74,6 +74,9 @@ services:
       # Billing is on when both the site URL and its service key are set, and
       # off when neither is. The key is a secret: set it in the host environment
       # or a .env file only, never here.
+      # Billing is required: set the site URL and key, or SKINTOKENS_BILLING=off to run
+      # every request free and without sign-in (development and self-hosting only).
+      SKINTOKENS_BILLING: ${SKINTOKENS_BILLING:-}
       SKINTOKENS_SITE_URL: ${SKINTOKENS_SITE_URL:-}
       SKINTOKENS_SERVICE_KEY: ${SKINTOKENS_SERVICE_KEY:-}
       SKINTOKENS_SITE_TIMEOUT_SEC: ${SKINTOKENS_SITE_TIMEOUT_SEC:-}

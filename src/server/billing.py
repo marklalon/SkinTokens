@@ -77,17 +77,31 @@ class BillingConfig:
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> Optional["BillingConfig"]:
         """The configuration, or ``None`` when billing is off. An empty variable
-        counts as unset; any invalid value raises ``ValueError``."""
+        counts as unset; any invalid value raises ``ValueError``.
+
+        Billing is required: without the site URL and service key the server
+        does not start, so that a deployment that lost them never serves paid
+        requests for free and without sign-in. ``SKINTOKENS_BILLING=off`` runs
+        without billing on purpose (development, self-hosting, tests)."""
         env = os.environ if env is None else env
+        mode = env.get("SKINTOKENS_BILLING", "").strip().lower() or "on"
+        if mode not in ("on", "off"):
+            raise ValueError("SKINTOKENS_BILLING must be on or off")
         timeout = _env_seconds(env, "SKINTOKENS_SITE_TIMEOUT_SEC", 5, 1, 60)
         heartbeat = _env_seconds(env, "SKINTOKENS_CHARGE_HEARTBEAT_SEC", 300, 30, 1500)
         url = env.get("SKINTOKENS_SITE_URL", "").strip()
         key = env.get("SKINTOKENS_SERVICE_KEY", "").strip()
-        if not url and not key:
+        if mode == "off":
+            if url or key:
+                raise ValueError("SKINTOKENS_BILLING=off conflicts with SKINTOKENS_SITE_URL / SKINTOKENS_SERVICE_KEY: "
+                                 "unset them, or remove SKINTOKENS_BILLING=off")
             return None
+        if not url and not key:
+            raise ValueError("billing is required: set SKINTOKENS_SITE_URL and SKINTOKENS_SERVICE_KEY, or "
+                             "SKINTOKENS_BILLING=off to serve every request free and without sign-in "
+                             "(development and self-hosting only)")
         if not url or not key:
-            raise ValueError("SKINTOKENS_SITE_URL and SKINTOKENS_SERVICE_KEY must be set together "
-                             "(set neither to run without billing)")
+            raise ValueError("SKINTOKENS_SITE_URL and SKINTOKENS_SERVICE_KEY must be set together")
         try:
             parts = urlsplit(url)
             parts.port  # Raises on a port that is not a number.

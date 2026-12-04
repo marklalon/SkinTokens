@@ -26,7 +26,7 @@ website's contract stays as it is; the clients change with this server
 
 | Topic | Decision |
 | --- | --- |
-| Enforcement | **Env-gated, strict.** With `SKINTOKENS_SITE_URL` and `SKINTOKENS_SERVICE_KEY` set, `/ws/generate` without a valid token is refused with `auth_required`. With neither set, billing is off and nothing is checked (dev, self-host, tests). Setting only one of the two fails startup. |
+| Enforcement | **Env-gated, strict.** With `SKINTOKENS_SITE_URL` and `SKINTOKENS_SERVICE_KEY` set, `/ws/generate` without a valid token is refused with `auth_required`. With neither set, the server does not start unless `SKINTOKENS_BILLING=off`, which turns billing off and checks nothing (dev, self-host, tests). Setting only one of the two, or `off` with either, fails startup. |
 | Site unreachable | **Fail closed.** A reserve that times out, cannot connect or gets a 5xx is refused with `code: "billing_unavailable"` and `"busy": true`. Nothing runs uncharged. |
 | Operation | `/ws/generate` = `rig`, always. No client field names an operation. |
 | Batch | `num_samples` (1 when omitted or `null`). The site checks it against the plan's `max_batch`; `SKINTOKENS_MAX_NUM_SAMPLES` stays the server-wide cap. The price is per request, whatever the batch. |
@@ -42,7 +42,7 @@ website's contract stays as it is; the clients change with this server
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `SKINTOKENS_SITE_URL` | unset | MotionCrossOL base URL, e.g. `https://motioncross.example`. Unset turns billing off. |
+| `SKINTOKENS_SITE_URL` | unset | MotionCrossOL base URL, e.g. `https://motioncross.example`. Required unless `SKINTOKENS_BILLING=off`. |
 | `SKINTOKENS_SERVICE_KEY` | unset | The `rig` backend's service key from the site's `/admin` (shown once). A secret: environment only, never baked into the image or logged. |
 | `SKINTOKENS_SITE_TIMEOUT_SEC` | 5 | Per-call timeout for the site (1–60). |
 | `SKINTOKENS_CHARGE_HEARTBEAT_SEC` | 300 | Interval between heartbeats on an open reservation (30–1500). The site lets a reservation expire after 30 minutes. |

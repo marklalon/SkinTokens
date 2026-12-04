@@ -16,6 +16,16 @@ FIXTURE_SPEC = "pool_fixtures:ECHO"
 
 
 @pytest.fixture(autouse=True)
+def _billing_off(monkeypatch):
+    """A billing setup in the developer's shell never reaches a test. Billing is
+    required unless turned off on purpose; tests that want it unset this."""
+    for name in ("SKINTOKENS_SITE_URL", "SKINTOKENS_SERVICE_KEY", "SKINTOKENS_SITE_TIMEOUT_SEC",
+                 "SKINTOKENS_CHARGE_HEARTBEAT_SEC"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SKINTOKENS_BILLING", "off")
+
+
+@pytest.fixture(autouse=True)
 def _quiet_logs():
     """Silence the per-request INFO spam during tests."""
     previous = serve.logger.level

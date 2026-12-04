@@ -190,6 +190,7 @@ def test_billing_off_makes_no_calls_and_ignores_auth(free_client, site, log, poo
                                  {"SKINTOKENS_SERVICE_KEY": "key"},
                                  {"SKINTOKENS_SITE_TIMEOUT_SEC": "never"}])
 def test_an_invalid_configuration_fails_startup_before_any_model_loads(monkeypatch, env):
+    monkeypatch.delenv("SKINTOKENS_BILLING", raising=False)
     started = []
     monkeypatch.setattr(serve, "WorkerPool", lambda *args, **kwargs: started.append(args))
     for name, value in env.items():
@@ -200,7 +201,18 @@ def test_an_invalid_configuration_fails_startup_before_any_model_loads(monkeypat
     assert not started
 
 
+def test_without_billing_or_billing_off_startup_fails(monkeypatch):
+    monkeypatch.delenv("SKINTOKENS_BILLING", raising=False)
+    started = []
+    monkeypatch.setattr(serve, "WorkerPool", lambda *args, **kwargs: started.append(args))
+    with pytest.raises(ValueError, match="billing is required"):
+        with TestClient(serve.app):
+            pass
+    assert not started
+
+
 def test_the_environment_turns_billing_on(pool, site, monkeypatch, log):
+    monkeypatch.delenv("SKINTOKENS_BILLING", raising=False)
     monkeypatch.setenv("SKINTOKENS_SITE_URL", site.url)
     monkeypatch.setenv("SKINTOKENS_SERVICE_KEY", SERVICE_KEY)
     with TestClient(serve.app) as client:
