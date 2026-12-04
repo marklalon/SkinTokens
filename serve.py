@@ -63,15 +63,18 @@ Environment variables:
                               (src/rig_package/glb_io/limits.py)
     SKINTOKENS_SITE_URL / SKINTOKENS_SERVICE_KEY  MotionCrossOL base URL and this
                               backend's service key: both set turns billing on,
-                              neither leaves it off
+                              neither leaves it off. With billing on, only
+                              requests carrying the key (the site's relay) get in
+    SKINTOKENS_ALLOWED_IPS    Addresses / CIDR ranges that may connect (unset: any)
     SKINTOKENS_SITE_TIMEOUT_SEC / SKINTOKENS_CHARGE_HEARTBEAT_SEC
                               Per-call timeout for the site (5) / interval of a
                               reservation's heartbeats (300)
 
-With billing off the server has no authentication; with it on, only
-``/ws/generate`` is checked. It accepts WebSocket connections from any origin:
-without billing, expose it only on a trusted network or behind an
-authenticating proxy.
+With billing on, only MotionCrossOL's relay gets in: every request must carry
+the service key (src/server/relay_gate.py), and ``SKINTOKENS_ALLOWED_IPS`` can
+also limit the addresses that may connect. With billing off the server has no
+authentication and accepts WebSocket connections from any origin: expose it
+only on a trusted network or behind an authenticating proxy.
 """
 
 import argparse
@@ -100,7 +103,7 @@ from pydantic import ValidationError
 
 from src.errors import GenerationError, InputError
 from src.rig_package.glb_io.limits import InputLimitConfigError, InputLimits
-from src.server import billing, config
+from src.server import billing, config, relay_gate
 from src.server.interruptions import InterruptionLimiter
 from src.server.config import GenParams, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, SUPPORTED_EXT
 from src.server.pool import WorkerPool
@@ -509,6 +512,13 @@ app.add_middleware(
     allow_methods=["GET"],
     allow_headers=["*"],
 )
+# Outermost: with billing on, only MotionCrossOL's relay, which sends the
+# service key, gets through; without it clients connect directly (development).
+app.add_middleware(
+    relay_gate.RelayGate,
+    key=lambda: state.billing_service.config.service_key if state.billing_service is not None else None,
+    allowed_ips=config.ALLOWED_IPS,
+)
 
 
 @app.get("/health")
@@ -581,11 +591,20 @@ uploading_by: dict[str, int] = {}
 
 
 def _client_host(client) -> str:
-    """The client's address without its port (``unknown`` without one)."""
+    """The client's address without its port (``unknown`` without one); a
+    string is an address the relay reported."""
+    if isinstance(client, str):
+        return client or "unknown"
     host = getattr(client, "host", None)
     if host is None and isinstance(client, tuple) and client:
         host = client[0]
     return str(host) if host else "unknown"
+
+
+def _ws_client(ws: WebSocket):
+    """Who the client is: the address MotionCrossOL's relay reports for it
+    (src/server/relay_gate.py), else the connection's own."""
+    return relay_gate.relay_identity(ws).get("client_ip") or ws.client
 
 
 def _access_token(auth) -> Optional[str]:
@@ -810,7 +829,7 @@ async def ws_generate(ws: WebSocket):
     ``"busy": true`` when a retry may help).
     """
     request_id = new_request_id()
-    record = _RequestRecord(request_id, ws.client)
+    record = _RequestRecord(request_id, _ws_client(ws))
     cancellation = None
     generation_task = None
     receiver_task = None
@@ -936,7 +955,7 @@ async def ws_generate(ws: WebSocket):
 
         # Uploads are capped apart from the queue, in all and per uploader.
         uploader = (record.limit_key() if record.charge is not None
-                    else f"addr:{_client_host(ws.client)}")
+                    else f"addr:{_client_host(_ws_client(ws))}")
         if state.uploading >= config.MAX_UPLOADING:
             await reject("server busy: too many uploads in progress; retry later", busy=True)
             return

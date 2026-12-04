@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from src.data.seeding import MAX_SEED
 from src.rig_package.glb_io.limits import upload_limit_mb
+from src.server.relay_gate import parse_allowed_ips
 
 logger = logging.getLogger("skintokens.serve")
 
@@ -109,6 +110,10 @@ MAX_QUEUE = env_int("SKINTOKENS_MAX_QUEUE", 16, 0, 10000)
 MAX_UPLOADING = env_int("SKINTOKENS_MAX_UPLOADING", 16, 1, 10000)
 USER_MAX_UPLOADING = env_int("SKINTOKENS_USER_MAX_UPLOADING", 2, 1, 10000)
 MAX_PENDING_CONNECTIONS = env_int("SKINTOKENS_MAX_PENDING_CONNECTIONS", 64, 1, 100000)
+# The addresses that may connect at all (MotionCrossOL's outgoing addresses);
+# unset, any. With billing on, requests must also carry the service key
+# (src/server/relay_gate.py).
+ALLOWED_IPS = parse_allowed_ips(os.environ.get("SKINTOKENS_ALLOWED_IPS"), "SKINTOKENS_ALLOWED_IPS")
 # Abnormal interruptions (a started request cancelled or abandoned before its
 # charge) allowed per user per window; per-user limits need billing.
 INTERRUPTION_LIMIT = env_int("SKINTOKENS_INTERRUPTION_LIMIT", 3, 1, 10000)

@@ -84,6 +84,10 @@ services:
       SKINTOKENS_BILLING: ${SKINTOKENS_BILLING:-}
       SKINTOKENS_SITE_URL: ${SKINTOKENS_SITE_URL:-}
       SKINTOKENS_SERVICE_KEY: ${SKINTOKENS_SERVICE_KEY:-}
+      # With billing on, only requests carrying the service key (the site's relay)
+      # get in. Optionally also allow only these addresses (the site's outgoing
+      # ones, comma-separated CIDRs); unset allows any.
+      SKINTOKENS_ALLOWED_IPS: ${SKINTOKENS_ALLOWED_IPS:-}
       SKINTOKENS_SITE_TIMEOUT_SEC: ${SKINTOKENS_SITE_TIMEOUT_SEC:-}
       SKINTOKENS_CHARGE_HEARTBEAT_SEC: ${SKINTOKENS_CHARGE_HEARTBEAT_SEC:-}
     volumes:

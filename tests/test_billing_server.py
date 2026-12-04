@@ -98,7 +98,8 @@ def billed(monkeypatch, site):
 
 @pytest.fixture
 def client(pool, billed):
-    with TestClient(serve.app) as client:
+    # As MotionCrossOL's relay sends them: with the service key (src/server/relay_gate.py).
+    with TestClient(serve.app, headers=RELAY) as client:
         serve.state.billing_service.retry_delays = (0.01, 0.01, 0.01)
         yield client
     assert serve.state.billing_service is None
@@ -110,6 +111,9 @@ def free_client(pool):
     with TestClient(serve.app) as client:
         yield client
     assert serve.state.admitted == 0
+
+
+RELAY = {"Authorization": f"Bearer {SERVICE_KEY}"}
 
 
 def header(*, auth=True, **extra):
@@ -215,7 +219,7 @@ def test_the_environment_turns_billing_on(pool, site, monkeypatch, log):
     monkeypatch.delenv("SKINTOKENS_BILLING", raising=False)
     monkeypatch.setenv("SKINTOKENS_SITE_URL", site.url)
     monkeypatch.setenv("SKINTOKENS_SERVICE_KEY", SERVICE_KEY)
-    with TestClient(serve.app) as client:
+    with TestClient(serve.app, headers=RELAY) as client:
         health = client.get("/health").json()
         assert health["billing"] == "ok" and health["status"] == "ok"
         assert not set(client.get("/limits").json()) & {"SITE_TIMEOUT_SEC", "CHARGE_HEARTBEAT_SEC",
@@ -348,6 +352,35 @@ def test_a_token_being_checked_holds_no_queue_slot(client, site, monkeypatch):
         assert serve.state.admitted == 0 and serve.state.uploading == 0
         assert terminal(first)["code"] == "auth_required"
     assert serve.state.admitted == 0
+
+
+def test_with_billing_only_the_relay_gets_in(pool, billed, site):
+    from starlette.websockets import WebSocketDisconnect
+    with TestClient(serve.app) as bare:
+        for path in ("/health", "/limits"):
+            assert bare.get(path).status_code == 401, path
+        with pytest.raises(WebSocketDisconnect):
+            with bare.websocket_connect("/ws/generate") as ws:
+                ws.send_json(header())
+                ws.send_bytes(UPLOAD)
+                ws.receive_json()
+    # Refused before the handler: nothing was reserved.
+    assert site.actions() == []
+
+
+def test_a_real_server_refuses_a_handshake_without_the_key(pool, billed, site):
+    from websockets.legacy.client import connect
+    from websockets.exceptions import InvalidStatusCode
+
+    async def run():
+        async with uvicorn_server(relay=False) as (_, port):
+            with pytest.raises(InvalidStatusCode) as refused:
+                async with connect(f"ws://127.0.0.1:{port}/ws/generate"):
+                    pass
+            return refused.value.status_code
+
+    assert asyncio.run(run()) == 403
+    assert site.actions() == []
 
 
 # ── commit ──────────────────────────────────────────────────────────────────
@@ -677,7 +710,7 @@ def test_a_late_commit_is_logged_as_an_error(client, site, log):
 
 
 def test_shutdown_waits_for_pending_settles(pool, billed, site, log):
-    with TestClient(serve.app) as client:
+    with TestClient(serve.app, headers=RELAY) as client:
         site.script("commit", Reply(delay=0.5))
         exchange(client)
         assert not log.summaries()
@@ -686,13 +719,27 @@ def test_shutdown_waits_for_pending_settles(pool, billed, site, log):
 
 # ── the real transport ──────────────────────────────────────────────────────
 
+def as_relayed(app):
+    """The app as MotionCrossOL's relay reaches it: every request carries the
+    service key (src/server/relay_gate.py), which the clients themselves never
+    hold. They reach the server through the site."""
+    async def relayed(scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            headers = [(k, v) for k, v in scope.get("headers", []) if k.lower() != b"authorization"]
+            scope = {**scope, "headers": headers + [(b"authorization", f"Bearer {SERVICE_KEY}".encode())]}
+        await app(scope, receive, send)
+    return relayed
+
+
 @contextlib.asynccontextmanager
-async def uvicorn_server():
+async def uvicorn_server(relay=True):
     """The app on a real Uvicorn server, configured as ``serve.main`` does
-    (the default WebSocket implementation of the installed version)."""
+    (the default WebSocket implementation of the installed version), behind
+    a stand-in for the site's relay unless ``relay`` is false."""
     import uvicorn
 
-    server = uvicorn.Server(uvicorn.Config(serve.app, ws_per_message_deflate=False,
+    app = as_relayed(serve.app) if relay else serve.app
+    server = uvicorn.Server(uvicorn.Config(app, ws_per_message_deflate=False,
                                            log_config=None, access_log=False))
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

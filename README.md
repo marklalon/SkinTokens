@@ -348,7 +348,8 @@ accounts through the website's charges API. It is off by default.
 |---|---|---|
 | `SKINTOKENS_BILLING` | `on` | `off` runs without billing: every request free and without sign-in (development and self-hosting only). Otherwise the site URL and key are required, and the server does not start without them. |
 | `SKINTOKENS_SITE_URL` | unset | The website's base URL (`http` or `https`, without credentials, query or fragment). |
-| `SKINTOKENS_SERVICE_KEY` | unset | The `rig` backend's service key from the website's `/admin` (shown once). A secret: set it in the environment or a `.env` file, never in the image or the Compose file. |
+| `SKINTOKENS_SERVICE_KEY` | unset | The `rig` backend's service key from the website's `/admin` (shown once), used both ways: the server calls the website with it, and accepts only requests that carry it (see below). A secret: set it in the environment or a `.env` file, never in the image or the Compose file. |
+| `SKINTOKENS_ALLOWED_IPS` | unset | Addresses and CIDR ranges that may connect at all (comma- or space-separated), e.g. the website's outgoing addresses; unset, any. Applies with billing on or off; an invalid entry stops the server at startup. |
 | `SKINTOKENS_SITE_TIMEOUT_SEC` | `5` | Timeout of each call to the website (1–60). |
 | `SKINTOKENS_CHARGE_HEARTBEAT_SEC` | `300` | Interval between heartbeats on an open reservation (30–1500); the website lets one expire after 30 minutes. |
 
@@ -360,10 +361,25 @@ website on the host is `http://host.docker.internal:3000`. Paid plans allow up
 to four samples per request, so a standalone server with billing on needs
 `SKINTOKENS_MAX_NUM_SAMPLES=4` (Compose sets it).
 
-With billing on, `WS /ws/generate` needs `"auth": {"access_token": …}` in the
-request header (the Python client: `--access-token` or
-`SKINTOKENS_ACCESS_TOKEN`). `/health` and `/limits` stay free and unchecked. A
-request is then handled like this:
+With billing on, clients never reach the server directly: the website relays
+their requests (MotionCrossOL `docs/plan.md` 9.6) after checking who is asking,
+with `Authorization: Bearer <SKINTOKENS_SERVICE_KEY>` on every request, the
+WebSocket handshake included. Anything without the key is refused before it
+reaches an endpoint (HTTP 401 `{"error":"relay_required"}`; a WebSocket
+handshake gets HTTP 403), except `GET /health` from the server's own host, for
+the container's health check. The relay's `X-MCX-User` and `X-MCX-Client-IP`
+headers (whom it relays for) are read only from requests with the key; the log
+and the per-address upload limit then use the relayed address.
+`SKINTOKENS_ALLOWED_IPS` can also restrict the addresses that may connect (or
+use a firewall); behind a TLS proxy on the same host, set `FORWARDED_ALLOW_IPS`
+so that uvicorn takes the client from `X-Forwarded-For`. When the website and
+the server are in different regions, serve the server over HTTPS. With billing
+off, clients connect directly (development).
+
+`WS /ws/generate` then needs `"auth": {"access_token": …}` in the request
+header, which the website passes on (the Python client: `--server
+https://<site>/relay/rig` with `--access-token` or `SKINTOKENS_ACCESS_TOKEN`).
+`/health` and `/limits` stay free. A request is then handled like this:
 
 1. Its cost is **reserved** before its upload is read. It is checked against
    the server's capacity first, but takes a slot only once its upload has
