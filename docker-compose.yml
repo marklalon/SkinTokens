@@ -113,6 +113,13 @@ services:
       timeout: 5s
       retries: 5
       start_period: 120s
+    # Without these the json-file log is a single file that never rotates
+    # and can fill the host disk.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
 volumes:
   skintokens-outputs:

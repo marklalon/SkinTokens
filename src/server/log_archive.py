@@ -9,6 +9,13 @@ also appended to ``$SKINTOKENS_OUTPUT_ROOT/logs/skintokens-YYYY-MM-DD.log``, nam
 the local date. The file only switches at a line boundary, so no line is split
 across two days.
 
+The volume would otherwise grow for the server's life, so the wrapper prunes
+it in a background thread: once as the command starts and then every
+:data:`PRUNE_INTERVAL_SEC` — daily logs older than
+:data:`LOG_RETENTION_DAYS` are deleted, and only the :data:`DUMP_KEEP` newest
+failure dumps (``dump/<date>/<request>/`` from :mod:`src.server.logs`) are
+kept.
+
 SIGTERM and SIGINT are forwarded only to the command, which owns the shutdown
 of its workers and their resources; the wrapper exits with
 the command's exit code. Archiving never stops the command: if the log
@@ -17,22 +24,106 @@ directory cannot be written, the wrapper says so once on stderr and carries on.
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
+from datetime import date, timedelta
 from pathlib import Path
 from typing import BinaryIO, Callable, Optional, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 LOG_PREFIX = "skintokens"
+# Retention: about three months of daily logs, and the 100 newest failure
+# dumps (SKINTOKENS_OUTPUT_ROOT/logs and /dump grow for the life of the
+# volume, so both are pruned at server start and then hourly).
+LOG_RETENTION_DAYS = 92
+DUMP_KEEP = 100
+# How often the running wrapper re-prunes the volume (see _prune_loop).
+PRUNE_INTERVAL_SEC = 3600
 
 
 def log_dir() -> Path:
     # Same default as src.server.logs.output_root().
     root = os.environ.get("SKINTOKENS_OUTPUT_ROOT", str(REPO_ROOT / "outputs" / "server"))
     return Path(root).expanduser().resolve() / "logs"
+
+
+def _date_of(name: str) -> Optional[date]:
+    """A ``YYYY-MM-DD`` prefix (the daily log name, a dump's date directory)
+    as a date, or None when absent or not a real date."""
+    match = re.search(r"(\d{4})-(\d{2})-(\d{2})", name)
+    if match is None:
+        return None
+    try:
+        return date(*(int(part) for part in match.groups()))
+    except ValueError:
+        return None
+
+
+def prune_logs(directory: Path, *, retention_days: int = LOG_RETENTION_DAYS) -> None:
+    """Delete this prefix' daily logs older than *retention_days*."""
+    cutoff = date.today() - timedelta(days=retention_days)
+    for path in Path(directory).glob(f"{LOG_PREFIX}-*.log"):
+        file_date = _date_of(path.stem)
+        if file_date is not None and file_date < cutoff:
+            with suppress(OSError):
+                path.unlink()
+
+
+def prune_dumps(directory: Path, *, keep: int = DUMP_KEEP) -> None:
+    """Keep the *keep* newest failure dumps (``<date>/<request>/``, by date,
+    then mtime); emptied date directories are removed."""
+    root = Path(directory)
+    if not root.is_dir():
+        return
+    epoch = date(1970, 1, 1)
+    entries = []  # (date, mtime, dump directory)
+    day_dirs = []
+    for day_dir in sorted(root.iterdir()):
+        try:
+            if not day_dir.is_dir():
+                continue
+            day = _date_of(day_dir.name) or epoch
+            day_dirs.append(day_dir)
+            # An undated directory is itself the dump.
+            children = [day_dir] if _date_of(day_dir.name) is None else [
+                p for p in day_dir.iterdir() if p.is_dir()]
+            for child in children:
+                with suppress(OSError):
+                    entries.append((day, child.stat().st_mtime, child))
+        except OSError:
+            continue
+    entries.sort()
+    for _, _, path in entries[: max(0, len(entries) - keep)]:
+        with suppress(OSError):
+            shutil.rmtree(path)
+    for day_dir in day_dirs:
+        with suppress(OSError):
+            day_dir.rmdir()  # only succeeds when empty
+
+
+def _prune_once(directory: Path) -> None:
+    """Delete old daily logs in *directory* and old failure dumps beside it;
+    never raises."""
+    try:
+        prune_logs(directory)
+        prune_dumps(Path(directory).parent / "dump")
+    except OSError as exc:
+        sys.stderr.write(f"[log_archive] retention pruning skipped: {exc}\n")
+        sys.stderr.flush()
+
+
+def _prune_loop(directory: Path, stop: threading.Event) -> None:
+    """Prune now, then every :data:`PRUNE_INTERVAL_SEC` until *stop* is set."""
+    while not stop.is_set():
+        _prune_once(directory)
+        if stop.wait(PRUNE_INTERVAL_SEC):
+            break
 
 
 class DailyLog:
@@ -136,6 +227,10 @@ def _pump(source: BinaryIO, sink: BinaryIO, archive: DailyLog) -> None:
 def run(command: Sequence[str], archive: DailyLog, *,
         stdout: Optional[BinaryIO] = None, stderr: Optional[BinaryIO] = None) -> int:
     """Run *command* with its output teed into *archive*; return its exit code."""
+    # Prune the volume in the background: at once, then periodically.
+    stop_pruning = threading.Event()
+    prune_thread = threading.Thread(
+        target=_prune_loop, args=(archive.directory, stop_pruning), name="retention-pruner", daemon=True)
     posix = os.name == "posix"
     process = subprocess.Popen(
         list(command), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -166,11 +261,15 @@ def run(command: Sequence[str], archive: DailyLog, *,
     try:
         for pump in pumps:
             pump.start()
+        prune_thread.start()
         code = process.wait()
         for pump in pumps:
             # A grandchild may keep a pipe open after the command exits.
             pump.join(timeout=5)
     finally:
+        stop_pruning.set()  # _prune_loop's wait returns at once when set.
+        if prune_thread.is_alive():  # not started if a pump failed to start
+            prune_thread.join(timeout=1)
         for signum, handler in previous.items():
             signal.signal(signum, handler)
         archive.close()
