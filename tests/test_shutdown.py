@@ -21,9 +21,9 @@ def test_close_waits_for_cleanup_after_event_pipe_eof(tmp_path, caplog, monkeypa
 
     async def scenario():
         pool = WorkerPool("pool_fixtures:RESOURCES", 2, options={
-            "finalize_delay": 6, "finalize_marker": str(marker)})
+            "finalize_delay": 2, "finalize_marker": str(marker)})
         await pool.start()
-        await pool.close(timeout=15)
+        await pool.close(timeout=10)
         assert all(w.process.exitcode == 0 for w in pool._workers)
         assert all(not w.reader.is_alive() for w in pool._workers)
         assert all(w.events.closed for w in pool._workers)

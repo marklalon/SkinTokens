@@ -368,7 +368,7 @@ def test_close_gives_up_at_its_deadline(site, log):
     async def main():
         service = make(site.url)
         charge = await reserve(service)
-        site.script("commit", Reply(delay=5.0))
+        site.script("commit", Reply(delay=1.0))
         charge.commit()
         reported = []
         charge.when_settled(lambda: reported.append(charge.outcome))
