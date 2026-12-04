@@ -49,6 +49,9 @@ def fresh_state():
     serve.state.cpu_pool = None
     serve.state.active_jobs = 0
     serve.state.admitted = 0
+    serve.state.uploading = 0
+    serve.state.pending = 0
+    serve.uploading_by.clear()
     serve.state.ready = True
     yield
     serve.state.pool = None

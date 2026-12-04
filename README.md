@@ -365,7 +365,9 @@ request header (the Python client: `--access-token` or
 `SKINTOKENS_ACCESS_TOKEN`). `/health` and `/limits` stay free and unchecked. A
 request is then handled like this:
 
-1. Its cost is **reserved** after it is admitted and before its upload is read.
+1. Its cost is **reserved** before its upload is read. It is checked against
+   the server's capacity first, but takes a slot only once its upload has
+   arrived, so a token the site refuses (or is slow to accept) holds none.
    The operation is `rig`, the batch is `num_samples`, and the price is per
    request. The website checks the token, the plan's limits and the balance.
 2. The reservation is kept open with heartbeats, and its priority orders the
@@ -410,6 +412,13 @@ names with the `SKINTOKENS_` prefix removed.
 The response also includes `MAX_NUM_SAMPLES`, `HEADER_TIMEOUT_SEC`,
 `UPLOAD_TIMEOUT_SEC`, and `MAX_QUEUE`. Use `/health` for
 current admission status and total admission capacity (`max_admitted`).
+Only requests whose upload has arrived count against it: a request still
+uploading holds an upload slot instead, at most `SKINTOKENS_MAX_UPLOADING`
+(default 16) in all and `SKINTOKENS_USER_MAX_UPLOADING` (2) per user, or per
+client address with billing off. At most `SKINTOKENS_MAX_PENDING_CONNECTIONS`
+(64) connections may be waiting to send their header. Refusals by these limits
+are `server busy` errors with `"busy": true`, except a user over their own upload
+limit, who gets `code` `too_many_requests`.
 Successful responses may be cached for 5 minutes.
 If an input limit is misconfigured, `/limits` returns HTTP 500 with
 `input limits are unavailable`. The configuration details are logged on the server.

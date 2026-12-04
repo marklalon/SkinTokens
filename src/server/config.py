@@ -94,7 +94,8 @@ MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 # Text messages (the request header, cancel messages) are small JSON objects.
 MAX_TEXT_MESSAGE_BYTES = 64 * 1024
 MAX_FILENAME_CHARS = 255
-# Seconds a client may take to send its header / its whole upload.
+# Seconds a client may take to send its header / its whole upload (counted
+# from the request's acceptance).
 HEADER_TIMEOUT_SEC = env_int("SKINTOKENS_HEADER_TIMEOUT_SEC", 30, 1, 3600)
 UPLOAD_TIMEOUT_SEC = env_int("SKINTOKENS_UPLOAD_TIMEOUT_SEC", 300, 1, 3600)
 # Requests allowed to wait for a worker beyond the ones running. Each holds its
@@ -102,11 +103,17 @@ UPLOAD_TIMEOUT_SEC = env_int("SKINTOKENS_UPLOAD_TIMEOUT_SEC", 300, 1, 3600)
 # to about (total workers + MAX_QUEUE) * MAX_UPLOAD_MB; further requests are
 # refused.
 MAX_QUEUE = env_int("SKINTOKENS_MAX_QUEUE", 16, 0, 10000)
+# Requests receiving their upload at once (they hold no queue slot meanwhile),
+# of those per user (per client address with billing off), and connections
+# that have not sent their header yet.
+MAX_UPLOADING = env_int("SKINTOKENS_MAX_UPLOADING", 16, 1, 10000)
+USER_MAX_UPLOADING = env_int("SKINTOKENS_USER_MAX_UPLOADING", 2, 1, 10000)
+MAX_PENDING_CONNECTIONS = env_int("SKINTOKENS_MAX_PENDING_CONNECTIONS", 64, 1, 100000)
 # Abnormal interruptions (a started request cancelled or abandoned before its
 # charge) allowed per user per window; per-user limits need billing.
 INTERRUPTION_LIMIT = env_int("SKINTOKENS_INTERRUPTION_LIMIT", 3, 1, 10000)
 INTERRUPTION_WINDOW_SEC = env_int("SKINTOKENS_INTERRUPTION_WINDOW_SEC", 600, 1, 3600)
-# Requests one user may have admitted at once (uploading, queued or running).
+# Requests one user may have accepted at once (uploading, queued or running).
 USER_MAX_ADMITTED = env_int("SKINTOKENS_USER_MAX_ADMITTED", 10, 1, 10000)
 EMPTY_CACHE_AFTER_INFERENCE = env_flag("SKINTOKENS_EMPTY_CACHE_AFTER_INFERENCE", True)
 # Fast decode: SDPA attention + static KV cache + CUDA-graph capture gives ~2x

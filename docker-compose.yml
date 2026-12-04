@@ -42,7 +42,12 @@ services:
       # holds its upload in the gateway, so this bounds gateway memory to
       # about (total workers + SKINTOKENS_MAX_QUEUE) * SKINTOKENS_MAX_UPLOAD_MB
       # (total workers = SKINTOKENS_WORKERS times the number of visible GPUs).
+      # Only requests whose upload has arrived count; ones still uploading are
+      # capped apart, in all and per user (per address without billing).
       SKINTOKENS_MAX_QUEUE: ${SKINTOKENS_MAX_QUEUE:-64}
+      SKINTOKENS_MAX_UPLOADING: ${SKINTOKENS_MAX_UPLOADING:-16}
+      SKINTOKENS_USER_MAX_UPLOADING: ${SKINTOKENS_USER_MAX_UPLOADING:-2}
+      SKINTOKENS_MAX_PENDING_CONNECTIONS: ${SKINTOKENS_MAX_PENDING_CONNECTIONS:-64}
       # Abnormal interruptions (a started request cancelled, abandoned or failed
       # on its own input before its charge) allowed per user per window; further
       # requests are refused until the window passes. Per-user limits need

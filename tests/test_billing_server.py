@@ -337,6 +337,19 @@ def test_a_full_server_is_refused_without_calling_the_site(client, site, monkeyp
     assert site.actions() == []
 
 
+def test_a_token_being_checked_holds_no_queue_slot(client, site, monkeypatch):
+    # The site answers slowly and then refuses the token: meanwhile the request
+    # takes none of the server's slots, so bogus tokens cannot fill the queue.
+    monkeypatch.setattr(serve, "_admission_limit", lambda: 1)
+    site.script("reserve", refusal(401, "auth_required", delay=0.5))
+    with client.websocket_connect("/ws/generate") as first:
+        first.send_json(header())
+        site.wait_for("reserve")
+        assert serve.state.admitted == 0 and serve.state.uploading == 0
+        assert terminal(first)["code"] == "auth_required"
+    assert serve.state.admitted == 0
+
+
 # ── commit ──────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("count", [1, 4])

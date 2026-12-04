@@ -457,3 +457,63 @@ def test_ws_refuses_requests_beyond_the_queue_limit(monkeypatch):
     assert "server busy" in _run_ws(ws)
     assert ws.incoming == [b"upload"]  # refused before receiving the upload
     assert serve.state.admitted == 8
+
+
+def test_ws_slow_upload_holds_no_queue_slot(monkeypatch):
+    # A client that sent its header but not its file holds an upload slot,
+    # never a queue slot: slow uploads cannot fill MAX_QUEUE.
+    monkeypatch.setattr(serve.config, "UPLOAD_TIMEOUT_SEC", 0.3)
+    seen = {}
+
+    async def run():
+        serve.state.pool = object()
+        serve.state.cpu_pool = object()
+        ws = _FakeWs('{"filename": "a.glb"}', hang=True)
+        task = asyncio.create_task(serve.ws_generate(ws))
+        await asyncio.sleep(0.1)
+        seen.update(admitted=serve.state.admitted, uploading=serve.state.uploading,
+                    by=dict(serve.uploading_by))
+        await task
+        return ws.sent[-1]["message"]
+
+    assert "not received" in asyncio.run(run())
+    assert seen == {"admitted": 0, "uploading": 1, "by": {"addr:test": 1}}
+    assert serve.state.uploading == 0 and serve.uploading_by == {}
+
+
+def test_ws_one_client_cannot_hold_more_uploads_than_its_cap(monkeypatch):
+    monkeypatch.setattr(serve.config, "USER_MAX_UPLOADING", 2)
+    serve.uploading_by["addr:test"] = 2
+    serve.state.uploading = 2
+    ws = _FakeWs('{"filename": "a.glb"}', b"upload")
+    assert "too many uploads from this client" in _run_ws(ws)
+    assert ws.sent[-1]["busy"] is True
+    assert ws.incoming == [b"upload"]
+    assert serve.uploading_by == {"addr:test": 2} and serve.state.uploading == 2
+
+
+def test_ws_uploads_are_capped_in_all(monkeypatch):
+    monkeypatch.setattr(serve.config, "MAX_UPLOADING", 3)
+    serve.state.uploading = 3
+    ws = _FakeWs('{"filename": "a.glb"}', b"upload")
+    assert "too many uploads in progress" in _run_ws(ws)
+    assert ws.incoming == [b"upload"] and serve.state.uploading == 3
+
+
+def test_ws_queue_filled_during_the_upload_is_refused(monkeypatch):
+    # Room is checked before the upload and again once it has arrived.
+    limits = iter([1, 0])
+    monkeypatch.setattr(serve, "_admission_limit", lambda: next(limits))
+    ws = _FakeWs('{"filename": "a.glb"}', b"upload")
+    assert "server busy" in _run_ws(ws)
+    assert ws.sent[-1]["busy"] is True
+    assert ws.incoming == []
+    assert serve.state.admitted == 0 and serve.state.uploading == 0
+
+
+def test_ws_pending_connections_are_capped(monkeypatch):
+    monkeypatch.setattr(serve.config, "MAX_PENDING_CONNECTIONS", 4)
+    serve.state.pending = 4
+    ws = _FakeWs('{"filename": "a.glb"}', b"upload")
+    assert "too many connections" in _run_ws(ws)
+    assert len(ws.incoming) == 2 and serve.state.pending == 4

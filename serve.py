@@ -50,7 +50,13 @@ Environment variables:
                               several times larger); default: rig payloads only
     SKINTOKENS_MAX_QUEUE      Requests that may wait beyond the ones the workers
                               hold (default 16); more are refused with
-                              "server busy"
+                              "server busy". Only requests whose upload has
+                              arrived (and, with billing, been reserved) count
+    SKINTOKENS_MAX_UPLOADING / SKINTOKENS_USER_MAX_UPLOADING
+                              Requests receiving their upload at once (16), and
+                              per user, or per address without billing (2)
+    SKINTOKENS_MAX_PENDING_CONNECTIONS
+                              Connections not past their header yet (64)
     SKINTOKENS_HEADER_TIMEOUT_SEC / SKINTOKENS_UPLOAD_TIMEOUT_SEC
                               Time a client has to send its header (30) / file (300)
     SKINTOKENS_MAX_UPLOAD_MB, SKINTOKENS_INPUT_*  Upload size and geometry limits
@@ -123,9 +129,14 @@ class ServerState:
     ready: bool = False
     loaded_at: float = 0.0
     active_jobs: int = 0
-    # Requests past their header, holding (or receiving) an upload: running,
-    # waiting for a worker or still uploading. Capped by ``_admission_limit``.
+    # Requests whose upload has arrived: running or waiting for a worker.
+    # Capped by ``_admission_limit``. A request still uploading, or whose
+    # token the site has not accepted yet, is not counted: it holds no slot.
     admitted: int = 0
+    # Requests receiving their upload (capped by config.MAX_UPLOADING), and
+    # connections that have not sent their header (MAX_PENDING_CONNECTIONS).
+    uploading: int = 0
+    pending: int = 0
     # The charges API client, or None while billing is off.
     billing_service: Optional[billing.Billing] = None
 
@@ -562,8 +573,19 @@ _ACCOUNT_MESSAGES = {
     "too_many_requests": "Too many of your requests are running at once",
 }
 interruption_rate = InterruptionLimiter(config.INTERRUPTION_LIMIT, config.INTERRUPTION_WINDOW_SEC)
-# Requests admitted per user (uploading, queued or running), by user key.
+# Requests accepted per user (uploading, queued or running), by user key.
 user_admitted: dict[str, int] = {}
+# Requests receiving their upload, by uploader: the user with billing on, the
+# client address with billing off.
+uploading_by: dict[str, int] = {}
+
+
+def _client_host(client) -> str:
+    """The client's address without its port (``unknown`` without one)."""
+    host = getattr(client, "host", None)
+    if host is None and isinstance(client, tuple) and client:
+        host = client[0]
+    return str(host) if host else "unknown"
 
 
 def _access_token(auth) -> Optional[str]:
@@ -809,7 +831,23 @@ async def ws_generate(ws: WebSocket):
         await ws.close()
 
     admitted = False
+    upload_slot: Optional[str] = None
+
+    def end_upload() -> None:
+        nonlocal upload_slot
+        if upload_slot is None:
+            return
+        state.uploading -= 1
+        uploading_by[upload_slot] -= 1
+        if not uploading_by[upload_slot]:
+            del uploading_by[upload_slot]
+        upload_slot = None
+
     try:
+        if state.pending >= config.MAX_PENDING_CONNECTIONS:
+            await reject("server busy: too many connections; retry later", busy=True)
+            return
+        state.pending += 1
         try:
             header = await asyncio.wait_for(ws.receive_text(), config.HEADER_TIMEOUT_SEC)
         except asyncio.TimeoutError:
@@ -818,6 +856,8 @@ async def ws_generate(ws: WebSocket):
         except KeyError:  # a binary frame
             await reject("expected a JSON request header before the file")
             return
+        finally:
+            state.pending -= 1
         record.raw_header = header
         req = _parse_text_message(header)
         record.header_valid = True
@@ -853,12 +893,13 @@ async def ws_generate(ws: WebSocket):
             return
 
         # Every admitted request holds its upload in this process until a
-        # worker takes it, so their number is capped.
+        # worker takes it, so their number is capped. Room is checked here,
+        # before the site is asked, but a slot is taken only once the upload
+        # has arrived: a refused token or a slow upload holds none.
         if state.admitted >= _admission_limit():
-            await reject(f"server busy: {state.admitted} requests running or queued; retry later")
+            await reject(f"server busy: {state.admitted} requests running or queued; retry later",
+                         busy=True)
             return
-        state.admitted += 1
-        admitted = True
 
         # Reserved before the upload is read and before anything queues.
         if record.billing is not None:
@@ -893,6 +934,22 @@ async def ws_generate(ws: WebSocket):
             user_admitted[record.limit_key()] = user_admitted.get(record.limit_key(), 0) + 1
             record.user_slot = record.limit_key()
 
+        # Uploads are capped apart from the queue, in all and per uploader.
+        uploader = (record.limit_key() if record.charge is not None
+                    else f"addr:{_client_host(ws.client)}")
+        if state.uploading >= config.MAX_UPLOADING:
+            await reject("server busy: too many uploads in progress; retry later", busy=True)
+            return
+        if uploading_by.get(uploader, 0) >= config.USER_MAX_UPLOADING:
+            if record.charge is not None:
+                await reject(_ACCOUNT_MESSAGES["too_many_requests"], code="too_many_requests")
+            else:
+                await reject("server busy: too many uploads from this client; retry later", busy=True)
+            return
+        state.uploading += 1
+        uploading_by[uploader] = uploading_by.get(uploader, 0) + 1
+        upload_slot = uploader
+
         try:
             file_data = await asyncio.wait_for(ws.receive_bytes(), config.UPLOAD_TIMEOUT_SEC)
         except asyncio.TimeoutError:
@@ -901,6 +958,13 @@ async def ws_generate(ws: WebSocket):
         except KeyError:  # a text frame
             await reject("invalid file: expected a binary message")
             return
+        end_upload()
+        if state.admitted >= _admission_limit():
+            await reject(f"server busy: {state.admitted} requests running or queued; retry later",
+                         busy=True)
+            return
+        state.admitted += 1
+        admitted = True
 
         record.upload = file_data
         record.upload_bytes = len(file_data)
@@ -1018,6 +1082,7 @@ async def ws_generate(ws: WebSocket):
             if outbox is not None:
                 await outbox.close()
         finally:
+            end_upload()
             # After the generation ended: a cancelled job keeps its user's
             # concurrency slot until its worker has really stopped it.
             if admitted:
