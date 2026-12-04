@@ -45,7 +45,7 @@ services:
       # Only requests whose upload has arrived count; ones still uploading are
       # capped apart, in all and per user (per address without billing).
       SKINTOKENS_MAX_QUEUE: ${SKINTOKENS_MAX_QUEUE:-64}
-      SKINTOKENS_MAX_UPLOADING: ${SKINTOKENS_MAX_UPLOADING:-32}
+      SKINTOKENS_MAX_UPLOADING: ${SKINTOKENS_MAX_UPLOADING:-128}
       SKINTOKENS_USER_MAX_UPLOADING: ${SKINTOKENS_USER_MAX_UPLOADING:-2}
       SKINTOKENS_MAX_PENDING_CONNECTIONS: ${SKINTOKENS_MAX_PENDING_CONNECTIONS:-64}
       # Abnormal interruptions (a started request cancelled, abandoned or failed
