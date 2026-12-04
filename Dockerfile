@@ -5,10 +5,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1
 
 # gcc/libc6-dev: Triton needs them to build launcher stubs for torch.compile
-# (inductor). curl: compose healthcheck.
+# (inductor).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    curl \
     gcc \
     libc6-dev \
     libgomp1 \
@@ -36,5 +35,12 @@ COPY configs ./configs
 COPY src ./src
 
 EXPOSE 8000
+
+# Match serve.py's default port when SKINTOKENS_PORT is unset. The endpoint
+# returns HTTP 200 even when all request slots are occupied.
+HEALTHCHECK --start-period=120s --interval=30s --timeout=5s --retries=5 \
+    CMD python -c "import http.client, os; \
+    conn = http.client.HTTPConnection('127.0.0.1', int(os.getenv('SKINTOKENS_PORT', '8087')), timeout=3); \
+    conn.request('GET', '/health'); raise SystemExit(conn.getresponse().status != 200)"
 
 CMD ["python", "-m", "src.server.log_archive", "python", "serve.py"]

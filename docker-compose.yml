@@ -105,12 +105,6 @@ services:
     mem_limit: ${SKINTOKENS_MEM_LIMIT:-32g}
     memswap_limit: ${SKINTOKENS_MEM_LIMIT:-32g}
     command: ["python", "-m", "src.server.log_archive", "python", "serve.py"]
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
-      interval: 30s
-      timeout: 5s
-      retries: 5
-      start_period: 120s
     # Without these the json-file log is a single file that never rotates
     # and can fill the host disk.
     logging:
