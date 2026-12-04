@@ -1128,7 +1128,9 @@ def main():
 
         def filter(self, record: logging.LogRecord) -> bool:
             message = record.getMessage()
-            return not ('"GET /health' in message
+            # /health of any method: the docker healthcheck's GET, and the OPTIONS
+            # preflights a cross-origin client (CORS) or proxy sends before it.
+            return not ('/health ' in message
                         or message.startswith("WebSocket /ws/")
                         or message in ("connection open", "connection closed"))
 
