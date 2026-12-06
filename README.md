@@ -352,7 +352,7 @@ the per-user limits the relay's headers give it.
 | Variable | Default | Meaning |
 |---|---|---|
 | `SKINTOKENS_ACCESS` | `relay` | `open` serves every request directly, free and without sign-in (development and self-hosting only). |
-| `SKINTOKENS_RELAY_SECRET` | unset | The `rig` backend's key from the website's `/admin` (shown once), which the relay signs its requests with; at least 16 characters. A secret: set it in the environment or a `.env` file, never in the image or the Compose file. The old `SKINTOKENS_SERVICE_KEY` value works as it. |
+| `SKINTOKENS_RELAY_SECRET` | unset | The `rig` backend's key from the website's `/admin` (shown once), which the relay signs its requests with; at least 16 characters. To serve several regions from one backend, list each region's key separated by commas (`mcxsk_a…,mcxsk_b…`): a request signed with any of them is accepted. A secret: set it in the environment or a `.env` file, never in the image or the Compose file. The old `SKINTOKENS_SERVICE_KEY` value works as it. |
 | `SKINTOKENS_RELAY_MAX_SKEW_SEC` | `300` | How far a signature's time may be from this server's clock (30–3600). Run NTP on both sides. |
 | `SKINTOKENS_ALLOWED_IPS` | unset | Addresses and CIDR ranges that may connect at all (comma- or space-separated), e.g. the website's outgoing addresses; unset, any. Applies in either mode; an invalid entry stops the server at startup. |
 

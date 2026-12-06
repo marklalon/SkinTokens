@@ -13,6 +13,10 @@ with the secret it shares with this server (``SKINTOKENS_RELAY_SECRET``)::
     X-MCX-Credits:   the credits reserved, for the logs      (jobs)
     X-MCX-Signature: hex HMAC-SHA256(secret, canonical string)
 
+``SKINTOKENS_RELAY_SECRET`` may list several keys, separated by commas: a request
+signed with any of them is accepted. One backend can so serve several regions
+of the site, each of which signs with its own backend key.
+
 The canonical string joins with newlines ``mcx-relay-v1``, the method (``GET``,
 or ``WS`` for a WebSocket handshake), the path with its query, then the
 time and the other headers above in that order (an absent one is empty). The
@@ -47,7 +51,7 @@ import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -71,15 +75,17 @@ _MAX_SEEN_CHARGES = 100_000
 
 @dataclass(frozen=True)
 class RelayConfig:
-    """``secret`` is None in open mode."""
+    """``secrets`` is None in open mode: else the keys a relayed request may be
+    signed with, one per site region this backend serves."""
 
-    secret: Optional[str] = field(default=None, repr=False)
+    secrets: Optional[tuple[str, ...]] = field(default=None, repr=False)
     max_skew_sec: int = 300
 
     @classmethod
     def from_env(cls, prefix: str, env: Optional[Mapping[str, str]] = None) -> "RelayConfig":
         """The configuration of ``<prefix>_ACCESS`` (``relay``, the default, or
-        ``open``), ``<prefix>_RELAY_SECRET`` and ``<prefix>_RELAY_MAX_SKEW_SEC``.
+        ``open``), ``<prefix>_RELAY_SECRET`` (one key, or several separated by
+        commas) and ``<prefix>_RELAY_MAX_SKEW_SEC``.
         Anything invalid raises ``ValueError``, so that a deployment that lost
         its secret never serves paid requests for free."""
         env = os.environ if env is None else env
@@ -103,14 +109,17 @@ class RelayConfig:
             if secret:
                 raise ValueError(f"{prefix}_ACCESS=open conflicts with {prefix}_RELAY_SECRET: unset one of them")
             return cls(None, skew)
-        if not secret:
+        secrets = tuple(dict.fromkeys(part.strip() for part in secret.split(",") if part.strip()))
+        if not secrets:
             hint = (f" (the old {prefix}_SERVICE_KEY can serve as it)" if f"{prefix}_SERVICE_KEY" in obsolete else "")
             raise ValueError(f"{prefix}_RELAY_SECRET is required{hint}: the secret MotionCrossOL signs relayed "
                              f"requests with; or {prefix}_ACCESS=open to serve every request directly, free and "
                              "without sign-in (development and self-hosting only)")
-        if len(secret) < 16 or not (secret.isascii() and secret.isprintable() and " " not in secret):
-            raise ValueError(f"{prefix}_RELAY_SECRET must be at least 16 printable ASCII characters without spaces")
-        return cls(secret, skew)
+        for key in secrets:
+            if len(key) < 16 or not (key.isascii() and key.isprintable() and " " not in key):
+                raise ValueError(f"{prefix}_RELAY_SECRET must be one or more comma-separated keys, each at least 16 "
+                                 "printable ASCII characters without spaces or commas")
+        return cls(secrets, skew)
 
 
 def parse_allowed_ips(value: Optional[str], name: str = "ALLOWED_IPS") -> Optional[Networks]:
@@ -182,16 +191,17 @@ def _request_path(scope: dict) -> str:
 class RelayGate:
     """ASGI middleware: refuses what did not come through the relay.
 
-    ``secret`` returns the shared secret, or ``None`` to let clients connect
-    directly (open mode); it is asked per request, so that the configuration
-    read at startup counts. ``max_skew_sec`` likewise.
+    ``secrets`` returns the shared secrets (a request signed with any of them
+    gets through), or ``None`` to let clients connect directly (open mode); it
+    is asked per request, so that the configuration read at startup counts.
+    ``max_skew_sec`` likewise.
     """
 
-    def __init__(self, app, *, secret: Callable[[], Optional[str]], allowed_ips: Optional[Networks] = None,
+    def __init__(self, app, *, secrets: Callable[[], Optional[Sequence[str]]], allowed_ips: Optional[Networks] = None,
                  max_skew_sec: Callable[[], int] = lambda: 300, open_paths: tuple[str, ...] = ("/health",),
                  clock: Callable[[], float] = time.time) -> None:
         self.app = app
-        self.secret = secret
+        self.secrets = secrets
         self.allowed_ips = allowed_ips
         self.max_skew_sec = max_skew_sec
         self.open_paths = open_paths
@@ -216,11 +226,11 @@ class RelayGate:
             self._log(f"addr:{address}", f"refused a request from {address}: not in the allowed addresses")
             await self._refuse(scope, receive, send, 403, "forbidden")
             return
-        secret = self.secret()
-        if secret is None:
+        secrets = self.secrets()
+        if secrets is None:
             await self.app(scope, receive, send)
             return
-        identity, problem = self._verify(scope, secret)
+        identity, problem = self._verify(scope, secrets)
         if identity is None:
             self._log(f"sig:{address}:{problem}", f"refused a request from {address}: {problem}"
                       f" ({scope.get('type')} {scope.get('path')})")
@@ -229,7 +239,7 @@ class RelayGate:
         scope["mcx_relay"] = identity
         await self.app(scope, receive, send)
 
-    def _verify(self, scope: dict, secret: str) -> tuple[Optional[dict[str, Any]], str]:
+    def _verify(self, scope: dict, secrets: Sequence[str]) -> tuple[Optional[dict[str, Any]], str]:
         """``(identity, "")`` for a request the relay signed, else ``(None, why)``."""
         time_value = _header(scope, b"x-mcx-time") or ""
         given = _header(scope, b"x-mcx-signature") or ""
@@ -239,8 +249,12 @@ class RelayGate:
             return None, "malformed signature"
         values = [_header(scope, name) or "" for name, _ in _FIELDS]
         method = "WS" if scope["type"] == "websocket" else scope.get("method", "GET")
-        expected = sign(secret, method, _request_path(scope), time_value, values)
-        if not hmac.compare_digest(given.encode("ascii"), expected.encode("ascii")):
+        path = _request_path(scope)
+        given_bytes = given.encode("ascii")
+        # Every key is tried, so that the time taken does not tell which matched.
+        matched = [hmac.compare_digest(given_bytes, sign(secret, method, path, time_value, values).encode("ascii"))
+                   for secret in secrets]
+        if not any(matched):
             return None, "bad signature"
         skew = self.max_skew_sec()
         if abs(self.clock() - int(time_value)) > skew:

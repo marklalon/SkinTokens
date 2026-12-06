@@ -13,6 +13,7 @@ SECRET = "relay-secret-for-tests-5f1c"
 
 
 def make_app(secret=SECRET, allowed=None, skew=300):
+    secrets = None if secret is None else (secret,) if isinstance(secret, str) else tuple(secret)
     app = FastAPI()
 
     @app.get("/health")
@@ -29,7 +30,7 @@ def make_app(secret=SECRET, allowed=None, skew=300):
         await ws.send_json(relay_gate.relay_identity(ws))
         await ws.close()
 
-    app.add_middleware(relay_gate.RelayGate, secret=lambda: secret, max_skew_sec=lambda: skew,
+    app.add_middleware(relay_gate.RelayGate, secrets=lambda: secrets, max_skew_sec=lambda: skew,
                        allowed_ips=relay_gate.parse_allowed_ips(allowed))
     return app
 
@@ -79,6 +80,18 @@ def test_a_signature_outside_the_time_window_is_refused():
     assert client(app).get("/who", headers=signed("GET", "/who", now=time.time() - 50)).status_code == 200
     for offset in (-61, 61):
         assert client(app).get("/who", headers=signed("GET", "/who", now=time.time() + offset)).status_code == 401
+
+
+def test_any_of_several_secrets_is_accepted():
+    # One backend serving several regions, each signing with its own key.
+    other = "region-two-secret-9a7e"
+    app = make_app(secret=(SECRET, other))
+    for key in (SECRET, other):
+        assert client(app).get("/who", headers=signed("GET", "/who", secret=key, user="u1")).json() == {"user": "u1"}
+        with client(app).websocket_connect("/ws/job", headers=signed("WS", "/ws/job", secret=key,
+                                                                      charge=f"c-{key[:6]}")) as ws:
+            assert ws.receive_json()["charge"] == f"c-{key[:6]}"
+    assert client(app).get("/who", headers=signed("GET", "/who", secret="another-secret-0000")).status_code == 401
 
 
 def test_the_relay_says_who_it_relays_for():
@@ -153,8 +166,22 @@ def test_an_empty_allow_list_allows_everyone():
 
 def test_the_configuration_comes_from_the_environment():
     config = relay_gate.RelayConfig.from_env("X", {"X_RELAY_SECRET": SECRET, "X_RELAY_MAX_SKEW_SEC": "60"})
-    assert (config.secret, config.max_skew_sec) == (SECRET, 60)
+    assert (config.secrets, config.max_skew_sec) == ((SECRET,), 60)
     assert SECRET not in repr(config)
-    assert relay_gate.RelayConfig.from_env("X", {"X_ACCESS": "open"}).secret is None
+    assert relay_gate.RelayConfig.from_env("X", {"X_ACCESS": "open"}).secrets is None
     with pytest.raises(ValueError, match="X_RELAY_SECRET is required"):
         relay_gate.RelayConfig.from_env("X", {})
+
+
+def test_several_secrets_are_separated_by_commas():
+    other = "region-two-secret-9a7e"
+    config = relay_gate.RelayConfig.from_env("X", {"X_RELAY_SECRET": f" {SECRET} ,{other},,{SECRET} "})
+    assert config.secrets == (SECRET, other)
+    assert other not in repr(config)
+    for value in (f"{SECRET},short", f"{SECRET},with space-0000000"):
+        with pytest.raises(ValueError, match="X_RELAY_SECRET"):
+            relay_gate.RelayConfig.from_env("X", {"X_RELAY_SECRET": value})
+    with pytest.raises(ValueError, match="X_RELAY_SECRET is required"):
+        relay_gate.RelayConfig.from_env("X", {"X_RELAY_SECRET": " , "})
+    with pytest.raises(ValueError, match="conflicts"):
+        relay_gate.RelayConfig.from_env("X", {"X_ACCESS": "open", "X_RELAY_SECRET": f"{SECRET},{other}"})

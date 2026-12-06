@@ -62,8 +62,9 @@ Environment variables:
     SKINTOKENS_MAX_UPLOAD_MB, SKINTOKENS_INPUT_*  Upload size and geometry limits
                               (src/rig_package/glb_io/limits.py)
     SKINTOKENS_RELAY_SECRET   The secret MotionCrossOL's relay signs requests with
-                              (this backend's key in the site's /admin); required
-                              unless SKINTOKENS_ACCESS=open
+                              (this backend's key in the site's /admin); several
+                              keys, comma-separated, to serve several regions;
+                              required unless SKINTOKENS_ACCESS=open
     SKINTOKENS_ACCESS         relay (default) or open: no relay, every request
                               served directly, free and without sign-in
     SKINTOKENS_RELAY_MAX_SKEW_SEC  How far a signature's time may be from this
@@ -435,10 +436,11 @@ def _load_relay_config() -> None:
     """Read who may connect from the environment; an invalid setting, or no
     secret outside open access, fails startup."""
     state.relay = relay_gate.RelayConfig.from_env("SKINTOKENS")
-    if state.relay.secret is None:
+    if state.relay.secrets is None:
         logger.info("Open access (SKINTOKENS_ACCESS=open): clients connect directly, nothing is billed")
     else:
-        logger.info("Relay access: only requests MotionCrossOL's relay signed are served")
+        logger.info("Relay access: only requests MotionCrossOL's relay signed are served (%d key%s)",
+                    len(state.relay.secrets), "" if len(state.relay.secrets) == 1 else "s")
 
 
 @asynccontextmanager
@@ -502,7 +504,7 @@ app.add_middleware(
 # access clients connect directly (development and self-hosting).
 app.add_middleware(
     relay_gate.RelayGate,
-    secret=lambda: state.relay.secret if state.relay is not None else None,
+    secrets=lambda: state.relay.secrets if state.relay is not None else None,
     max_skew_sec=lambda: state.relay.max_skew_sec if state.relay is not None else 300,
     allowed_ips=config.ALLOWED_IPS,
 )
