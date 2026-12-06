@@ -67,6 +67,14 @@ services:
       SKINTOKENS_EMPTY_CACHE_AFTER_INFERENCE: 1
       SKINTOKENS_FAST_DECODE: 1
       SKINTOKENS_FAST_DECODE_BACKEND: inductor
+      # torch.compile's on-disk caches (inductor FX graphs, AOTAutograd, Triton
+      # kernels) on the volume, so a recreated container reuses the compiled
+      # decode step instead of rebuilding it at every start. The CUDA graphs
+      # themselves cannot be saved (they hold this process's GPU addresses) and
+      # are still captured at startup, which is quick once the kernels are cached.
+      # Safe to delete; it is rebuilt on the next start.
+      TORCHINDUCTOR_CACHE_DIR: /data/outputs/cache/torchinductor
+      TRITON_CACHE_DIR: /data/outputs/cache/triton
       # Input hardening limits for untrusted uploads (see src/rig_package/glb_io/limits.py)
       SKINTOKENS_MAX_UPLOAD_MB: ${SKINTOKENS_MAX_UPLOAD_MB:-32}
       SKINTOKENS_INPUT_MAX_NODES: ${SKINTOKENS_INPUT_MAX_NODES:-4096}

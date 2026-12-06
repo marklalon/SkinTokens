@@ -220,7 +220,9 @@ the worker count.
 
 With `SKINTOKENS_FAST_DECODE_BACKEND=inductor` (the Compose default), the
 step is compiled before it is captured: startup takes longer, but each step
-can run faster than the unfused path. Standalone Python defaults to
+can run faster than the unfused path. Compose keeps the compile cache in the
+output volume (`TORCHINDUCTOR_CACHE_DIR`, `TRITON_CACHE_DIR` under
+`/data/outputs/cache`), so only the first start compiles in full. Standalone Python defaults to
 `SKINTOKENS_FAST_DECODE_BACKEND=cudagraphs`, which does not require Triton.
 
 > [!NOTE]
