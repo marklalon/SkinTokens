@@ -1114,6 +1114,7 @@ def main():
     # barely compresses, and zlib-ing tens of MB (on the event loop, stalling
     # every other connection) cost ~2s per request on a 24 MB upload.
     uvicorn.run(app, host=args.host, port=args.port, workers=1,
+                ws_ping_timeout=config.env_int("SKINTOKENS_WS_PING_TIMEOUT_SEC", 300, 1, 3600),
                 ws_max_size=MAX_UPLOAD_BYTES + 64 * 1024, ws_per_message_deflate=False,
                 log_config=log_config)
 
