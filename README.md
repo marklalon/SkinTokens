@@ -322,8 +322,8 @@ supports in `output_formats`. The whole GLB (`"output": "glb"`) is served only
 when the server sets `SKINTOKENS_ENABLE_GLB_OUTPUT=1`; any other request is
 refused before its upload.
 
-A request's result is one `done` message followed by one binary frame that holds
-all its samples, so it is delivered entirely or not at all:
+By default, a result has one `done` message followed by one binary message
+holding all samples.
 
 ```
 server -> {"stage": "done", "num_samples": 2, "payload_sizes": [1200, 1350],
@@ -331,12 +331,16 @@ server -> {"stage": "done", "num_samples": 2, "payload_sizes": [1200, 1350],
 server -> <binary: the payloads joined in sample order>
 ```
 
+- With `"accept_result_chunks": true`, rig results larger than 256 KiB include
+  `payload_chunks` in `done`. Concatenate that many binary messages in order
+  before splitting samples. Discard incomplete results. Without this field,
+  read one binary message.
 - `payload_sizes` has one entry per sample, in sample order; `payload_size` is
   their sum and the frame's length.
 - The payloads are joined as they are, without an archive or extra header; each
   is a complete rig payload (or GLB). Check that the sizes add up to the frame's
   length, then slice it.
-- A client's message size limit must cover the whole batch (the Python client
+- By default the message size limit must cover the whole batch (the Python client
   accepts 1 GiB).
 - Clients written for one frame per sample still work with one sample, but not
   with more.

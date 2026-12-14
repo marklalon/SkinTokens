@@ -112,6 +112,7 @@ from src.server.worker import GenerationCancelled
 
 WORKER_SPEC = "src.server.pipeline:SERVICE"  # the GPU stage
 CPU_WORKER_SPEC = "src.server.stages:SERVICE"  # the CPU stages
+RIG_RESULT_CHUNK_BYTES = 256 * 1024
 
 
 def new_request_id() -> str:
@@ -788,6 +789,9 @@ async def ws_generate(ws: WebSocket):
                  "payload_sizes": [N, ...], "payload_size": sum, "seed": ...}
       server -> <binary: the n rig payloads or GLBs joined in sample order>
 
+    With accept_result_chunks=true a large rig result is sent as
+    payload_chunks consecutive binary messages after the same done header.
+
     ``output`` defaults to ``"rig"``; formats outside ``config.OUTPUT_FORMATS``
     (``"glb"`` unless SKINTOKENS_ENABLE_GLB_OUTPUT=1) are refused before the upload.
 
@@ -997,8 +1001,7 @@ async def ws_generate(ws: WebSocket):
         results = await generation_task  # list of (payload, meta) tuples
         await outbox.flush()
 
-        # One message and one frame for all samples: a request's result is
-        # delivered entirely or not at all.
+        # Chunk boundaries are independent of sample boundaries.
         payloads = [payload for payload, _meta in results]
         frame = b"".join(payloads)
         done_message = {
@@ -1012,8 +1015,15 @@ async def ws_generate(ws: WebSocket):
             "payload_size": len(frame),
             "payload_sizes": [len(payload) for payload in payloads],
         }
-        await ws.send_json(done_message)
-        await ws.send_bytes(frame)
+        chunk = RIG_RESULT_CHUNK_BYTES
+        if params.output == "rig" and req.get("accept_result_chunks") is True and len(frame) > chunk:
+            done_message["payload_chunks"] = (len(frame) + chunk - 1) // chunk
+            await ws.send_json(done_message)
+            for offset in range(0, len(frame), chunk):
+                await ws.send_bytes(frame[offset:offset + chunk])
+        else:
+            await ws.send_json(done_message)
+            await ws.send_bytes(frame)
         # Recorded before the close: the client closes as soon as it has the
         # frame, and a failing close does not undo a delivered result.
         record.delivered(len(payloads), len(frame))

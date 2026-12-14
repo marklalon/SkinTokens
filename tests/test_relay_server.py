@@ -1,7 +1,7 @@
 """The gateway behind MotionCrossOL's relay (MotionCrossOL
 docs/refactor-relay-billing.md): only signed requests get in, a request queues
 at the priority the relay gives it, and the per-user limits count against the
-user it names; and the one-frame result of every request. The site reserves
+user it names; and result framing. The site reserves
 and settles the charges; the server never calls it."""
 import argparse
 import asyncio
@@ -134,6 +134,24 @@ def samples_of(done, frame):
 
 
 # ── result framing ──────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("accept,size", [(False, 150000), (True, 131072), (True, 150000), (True, 262144)])
+def test_rig_result_chunks(client, pool, accept, size):
+    pool.make_payload = lambda index: bytes([index]) * size
+    with connect(client) as ws:
+        ws.send_json(header(num_samples=2, accept_result_chunks=accept))
+        ws.send_bytes(UPLOAD)
+        done = terminal(ws)
+        if accept and 2 * size > 256 * 1024:
+            assert done["payload_chunks"] == 2
+            first = ws.receive_bytes()
+            assert len(first) == 256 * 1024
+            frame = first + ws.receive_bytes()
+        else:
+            assert "payload_chunks" not in done
+            frame = ws.receive_bytes()
+        assert ws.receive()["type"] == "websocket.close"
+    assert samples_of(done, frame) == [pool.make_payload(i) for i in range(2)]
 
 @pytest.mark.parametrize("count", [1, 3])
 @pytest.mark.parametrize("relay", [False, True])
