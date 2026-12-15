@@ -9,6 +9,7 @@ from scipy.spatial.distance import cdist
 from src.errors import GenerationError
 from ..info.asset import Asset
 from . import validate
+from .chains import central_detours, exterior_depth
 from .geometry import Surface, distinct_tips, nearest_bones, norm, unit
 
 
@@ -142,11 +143,16 @@ class Evaluation:
     warnings: list[str] = field(default_factory=list)
 
     @property
+    def chain_defect(self):
+        return self.parts["detour_depth"] + self.parts["exterior_depth"]
+
+    @property
     def key(self):
-        return -self.score, -self.parts["coverage"], self.redundant, self.index
+        return (self.chain_defect > 0, -self.parts.get("regional_legs", 0),
+                -self.score, -self.parts["coverage"], self.redundant, self.index)
 
     def quality(self, repairs):
-        low = self.score < 60 or self.parts["coverage"] < .48 or (
+        low = self.chain_defect > 0 or self.score < 60 or self.parts["coverage"] < .48 or (
             self.parts["volume"] is not None and self.parts["volume"] < .35)
         level = "low" if low else "medium" if self.score < 80 or self.warnings else "high"
         warnings = self.warnings.copy()
@@ -198,7 +204,9 @@ def evaluate(surface, index, asset):
     keep = lengths > eps
     edges = np.column_stack((joints[parents[keep]], joints[keep]))
     edges = np.unique(edges, axis=0).reshape(-1, 2, 3)
-    parts = dict(coverage=float(coverage), volume=surface.volume(edges),
+    depth = sum(d.depth for d in central_detours(asset, surface))
+    parts = dict(coverage=float(coverage), volume=surface.volume(edges), detour_depth=depth,
+                 exterior_depth=exterior_depth(asset, surface, lengths),
                  topology=float(topology), chain=_chain_fit(parents, lengths, directions, degrees, eps),
                  symmetry=_symmetry(surface, edges), consensus=None)
     return Evaluation(index, asset, distances, directions, owners, parts,
@@ -225,6 +233,13 @@ def finalize(surface, result, candidates):
     available = {k: w for k, w in weights.items() if parts[k] is not None}
     result.score = 100 * sum(w * parts[k] for k, w in available.items()) / sum(available.values())
 
+    # A single wrong parent moves the entire continuation. Averaging over
+    # all turns lets unrelated well-formed limbs dilute that cost.
+    result.score = max(0., result.score - min(30, 4 * result.chain_defect))
+    if parts["detour_depth"]:
+        result.warnings.append("off_axis_chain")
+    if parts["exterior_depth"]:
+        result.warnings.append("exterior_chain")
     if parts["coverage"] < .67:
         result.warnings.append("incomplete_limb_coverage")
     if surface.volume_confidence < .5:

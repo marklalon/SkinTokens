@@ -338,6 +338,7 @@ def run_rig(
         print(f"[PROFILE] Inference for {filepaths[i].name}: {inference_elapsed:.3f}s")
 
         surface = Surface(asset, species=species)
+        instance_ends = asset.vertex_bias
         for sample_idx, pred in enumerate(preds):
             asset = pred.asset
             assert asset is not None
@@ -363,7 +364,7 @@ def run_rig(
                         # Rebind changed hierarchies and enforce independent
                         # panel weights even when the decoder got the bones right.
                         from src.rig_package.skinning import bind
-                        skin, _ = bind(asset, surface, None, lambda: None)
+                        skin, _ = bind(asset, surface, instance_ends, lambda: None)
                     transfer_rigging(
                         source_asset=asset,
                         skin=skin,

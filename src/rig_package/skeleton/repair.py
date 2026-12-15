@@ -6,6 +6,7 @@ import numpy as np
 from scipy.spatial.distance import cdist
 
 from src.errors import GenerationError
+from .chains import central_detours, reattach_central_chains
 from .completion import complete_legs, complete_panels, limit_fluttering, mirror_fan, place_wing_helpers
 from .geometry import norm, unit
 from .scoring import evaluate, finalize
@@ -183,7 +184,8 @@ def _extend(asset, surface):
     _move(asset, ids[use], delta, surface)
 
 
-_EDITS = (_collapse, _merge, split_mirrored_links, _center, _smooth, _mirror, _extend)
+_EDITS = (_collapse, _merge, split_mirrored_links, reattach_central_chains,
+          _center, _smooth, _mirror, _extend)
 
 
 def _improves(old, new, scale):
@@ -245,9 +247,11 @@ def _completions(surface):
 def repair(surface, current, ranked, check, *, completion_only=False):
     applied = []
     completions = tuple(_completions(surface))
-    edits_to_try = completions if completion_only else (*_EDITS, *completions)
-    for edit in edits_to_try:
+    base_edits = (reattach_central_chains,) if completion_only else _EDITS
+    for edit in (*base_edits, *completions):
         check()
+        if edit is reattach_central_chains and not current.parts["detour_depth"]:
+            continue
         source = current.asset
         # Only the small skeleton buffers are mutable. Mesh data stays shared.
         proposal = replace(source, matrix_local=source.matrix_local.copy(),
@@ -272,11 +276,14 @@ def repair(surface, current, ranked, check, *, completion_only=False):
         finalize(surface, result, ranked)
         # A false cross-link can improve the distance score by spanning empty
         # space. A verified mirror fork takes precedence over that score.
-        if edit in completions:
+        if edit is reattach_central_chains:
+            accept = (result.parts["detour_depth"] < current.parts["detour_depth"]
+                      and result.short <= current.short and result.redundant <= current.redundant)
+        elif edit in completions:
             accept = _accept_completion(edit, surface, current, result)
         else:
             accept = structural or _improves(current, result, surface.scale)
-        if accept:
+        if accept and result.chain_defect <= current.chain_defect:
             current = result
             applied.extend(changes)
     return current, applied
@@ -294,7 +301,7 @@ def finish_wings(asset, surface, edits):
 
 def complete_prediction(asset, surface):
     """Offline single-sample path. Discard stale weights only on a real edit."""
-    if not any(_completions(surface)):
+    if not any(_completions(surface)) and not central_detours(asset, surface):
         return asset, []
     bare = replace(asset, skin=None, sampled_vertex_groups=None)
     current = evaluate(surface, 0, bare)

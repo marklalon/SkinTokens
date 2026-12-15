@@ -84,7 +84,7 @@ def test_instance_totals_at_limit_and_one_over(monkeypatch, key, limit, kind, mo
         stages.run_job(dict(seed=42, stage="prepare", suffix=".glb"), source, Cancellation())
 
 
-def test_only_opposite_boundary_edges_within_one_instance_weld():
+def test_single_shared_edge_welds_only_within_one_instance():
     asset = strip(2)
     # Explode a quad into two triangles, a lone point contact, and a zero-area face.
     points = asset.vertices[asset.faces].reshape(-1, 3)
@@ -102,6 +102,94 @@ def test_only_opposite_boundary_edges_within_one_instance_weld():
     skin.weights[1] = 0
     with pytest.raises(GenerationError):
         quality.validate(skin, mesh, asset.J)
+
+
+@pytest.mark.parametrize("proxy", [False, True])
+def test_continuous_cut_between_instances_has_identical_skin(monkeypatch, proxy):
+    # Split a strip along its length. Each instance also has UV splits.
+    asset = strip(40, 8)
+    bottom = asset.vertices[asset.faces].reshape(-1, 3)
+    top = bottom.copy()
+    top[:, 1] += .12
+    asset.vertices = np.vstack([bottom, top])
+    asset.faces = np.arange(asset.N).reshape(-1, 3)
+    ends = [len(bottom), asset.N]
+    mesh = build_mesh(asset, ends, check)
+    assert len(mesh.vertices) == 120
+    if proxy:
+        monkeypatch.setattr(diffusion, "_FACTOR_BYTES", 50_000)
+    skin, stats = skinning.bind(asset, Surface(asset), ends, check)
+    assert stats["proxy_components"] == int(proxy)
+    _, first, pos = np.unique(asset.vertices, axis=0, return_index=True, return_inverse=True)
+    np.testing.assert_array_equal(skin.ids, skin.ids[first[pos]])
+    np.testing.assert_array_equal(skin.weights, skin.weights[first[pos]])
+
+
+def test_cut_does_not_join_a_point_contact_or_back_to_back_copy():
+    asset = strip(4)
+    top = asset.vertices.copy()
+    top[:, 1] += .12
+    contact = np.array([top[1], top[1] + [0, 0, 1], top[1] + [.5, 0, 1]])
+    asset.vertices = np.vstack([asset.vertices, top, contact])
+    asset.faces = np.vstack([asset.faces, asset.faces + 8, [16, 17, 18]])
+    nodes = build_mesh(asset, [8, 16, 19], check).original_to_node
+    assert nodes[5] == nodes[9] and nodes[16] != nodes[9]
+    asset.vertices = np.vstack([top, top])
+    asset.faces = np.vstack([asset.faces[:6], asset.faces[:6, ::-1] + 8])
+    assert len(build_mesh(asset, [8, 16], check).vertices) == 16
+
+
+@pytest.mark.parametrize("ends", [None, [32], [16, 32], [24, 32], [8, 16, 24, 32]])
+def test_material_cut_continues_through_four_face_junction(ends):
+    # The middle line is shared by all four sheets, regardless of which
+    # pairs the first pass through the per-material UV seams can see.
+    asset = strip(4)
+    seam = asset.vertices[:4]
+    faces = asset.faces
+    offsets = [[0, 1, 0], [0, 0, 1], [0, -1, 0], [0, 0, -1]]
+    asset.vertices = np.vstack([np.vstack([seam, seam + delta]) for delta in offsets])
+    asset.faces = np.vstack([faces, faces[:, ::-1] + 8, faces + 16, faces[:, ::-1] + 24])
+    nodes = build_mesh(asset, ends, check).original_to_node.reshape(4, 8)
+    assert np.all(nodes[:, :4] == nodes[0, :4])
+    assert len(np.unique(nodes[:, 4:])) == 16
+
+
+@pytest.mark.parametrize("ends", [None, [32], [16, 32], [24, 32], [8, 16, 24, 32]])
+def test_folded_sheet_on_continuous_surface_survives_material_merge(ends):
+    asset = strip(4)
+    seam, faces = asset.vertices[:4], asset.faces
+    offsets = [[0, 1, 0], [0, -1, 0], [0, 0, 1], [0, .02, .5]]
+    asset.vertices = np.vstack([np.vstack([seam, seam + delta]) for delta in offsets])
+    asset.faces = np.vstack([faces, faces[:, ::-1] + 8, faces + 16, faces[:, ::-1] + 24])
+    mesh = build_mesh(asset, ends, check)
+    nodes = mesh.original_to_node.reshape(4, 8)
+    assert np.all(nodes[:, :4] == nodes[0, :4])
+    assert len(mesh.vertices) == 20
+
+
+@pytest.mark.parametrize("shift,ends", [(0, [16, 24, 32]), (8, [8, 24, 32]), (16, [8, 16, 32])])
+def test_ambiguous_four_face_contact_is_independent_of_instance_order(shift, ends):
+    asset = strip(4)
+    seam, faces = asset.vertices[:4], asset.faces
+    offsets = [[0, 1, 0], [0, 0, 1], [0, -1, 0], [0, 0, -1]]
+    vertices = np.vstack([np.vstack([seam, seam + delta]) for delta in offsets])
+    asset.vertices = np.roll(vertices, shift, axis=0)
+    faces = np.vstack([faces, faces + 8, faces[:, ::-1] + 16, faces[:, ::-1] + 24])
+    asset.faces = (faces + shift) % 32
+    assert len(build_mesh(asset, ends, check).vertices) == 32
+
+
+@pytest.mark.parametrize("ends", [None, [10], [5, 10]])
+def test_sharp_closed_rim_survives_material_merge(ends):
+    asset = strip(4)
+    rim = [[1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]]
+    asset.vertices = np.array([*rim, [0, 0, 0], *rim, [0, 0, .55]], np.float32)
+    i = np.arange(4)
+    faces = np.column_stack([i, (i + 1) % 4, np.full(4, 4)])
+    asset.faces = np.vstack([faces, faces[:, ::-1] + 5])
+    nodes = build_mesh(asset, ends, check).original_to_node
+    np.testing.assert_array_equal(nodes[:4], nodes[5:9])
+    assert nodes[4] != nodes[9]
 
 
 @pytest.mark.parametrize("wall", [False, True])

@@ -213,6 +213,129 @@ def test_mirrored_chain_becomes_siblings_and_keeps_descendants(trunk):
     assert row.parents.tolist() == [-1, 0, 1, 2, 3]
 
 
+def neck_candidate():
+    # Two side branches, one carrying a long central continuation. Emit
+    # the unused spine joint last to exercise topological reordering.
+    points = [[0, 0, -.35], [0, 0, -.15], [.08, -.03, -.08], [.08, -.12, 0],
+              [.01, -.12, .1], [.01, -.1, .2], [.01, -.1, .3], [.01, -.15, .4],
+              [-.08, -.03, -.08], [-.08, -.12, 0], [0, 0, -.04]]
+    return candidate(0, points, [-1, 0, 1, 2, 3, 4, 5, 6, 1, 8, 1])
+
+
+def test_central_chain_returns_to_spine_without_global_symmetry():
+    mesh = mesh_of(trimesh.creation.box(extents=[.4, .4, 1]))
+    row = neck_candidate()
+    surface, (old,), _ = ranking(mesh, row)
+    surface.axis = None
+    new, edits = repair(surface, old, [old], lambda: None)
+    assert "reattach_central_chains" in edits
+    assert new.parts["detour_depth"] == 0 and "off_axis_chain" not in new.warnings
+    assert new.score > old.score
+    a = new.asset
+    assert np.all(a.parents[1:] < np.arange(1, a.J))
+    by_name = {a.joint_names[i]: a.joint_names[p] for i, p in enumerate(a.parents) if i}
+    assert by_name == {f"joint{i}": f"joint{10 if i == 4 else p}"
+                       for i, p in enumerate(row.parents) if i}
+    np.testing.assert_array_equal(old.asset.parents, row.parents)
+    assert old.asset.parents[4] == 3
+
+
+def test_offline_repair_repositions_exterior_stub_and_discards_old_skin():
+    mesh = mesh_of(trimesh.creation.box(extents=[.4, .4, 1]))
+    row = neck_candidate()
+    # A short stub outside the torso, with the attachment chord inside.
+    row.joints[10] = [0, -.22, -.13]
+    surface, (old,), _ = ranking(mesh, row)
+    old.asset.skin = np.ones((mesh.N, old.asset.J)) / old.asset.J
+    asset, changes = repair_module.complete_prediction(old.asset, surface)
+    assert changes == ["reattach_central_chains"] and asset.skin is None
+    assert old.asset.skin is not None
+    stub = asset.joint_names.index("joint10")
+    assert asset.parents[asset.joint_names.index("joint4")] == stub
+    assert surface.occupied(asset.joints[[stub]])[0]
+    assert not surface.occupied(old.asset.joints[[10]])[0]
+
+
+def test_unrepairable_detour_loses_even_to_lower_coverage(monkeypatch):
+    mesh = mesh_of(trimesh.creation.box(extents=[.4, .4, 1]))
+    row = neck_candidate()
+    short = candidate(1, row.joints[:2], [-1, 0])
+    surface, ranked, _ = ranking(mesh, row, short)
+    winner, bad = ranked
+    assert winner.index == 1 and winner.parts["coverage"] < bad.parts["coverage"]
+    assert bad.parts["detour_depth"] == 4 and "off_axis_chain" in bad.warnings
+    monkeypatch.setattr(surface, "occupied", lambda p: np.zeros(len(p), bool))
+    after, edits = repair(surface, bad, ranked, lambda: None)
+    assert "reattach_central_chains" not in edits and after.asset.parents[4] == 3
+
+
+def test_paired_returning_limbs_are_not_a_trunk():
+    mesh = mesh_of(trimesh.creation.box(extents=[.4, .4, 1]))
+    row = neck_candidate()
+    paired = candidate(0, np.vstack([row.joints, row.joints[4:8] * [-1, 1, 1]]),
+                       [*row.parents, 9, 11, 12, 13])
+    _, (result,), _ = ranking(mesh, paired)
+    assert result.parts["detour_depth"] == 0
+
+
+@pytest.mark.parametrize("extra_joint", [False, True])
+def test_mirrored_limbs_straddling_midline_threshold_keep_both_parents(extra_joint):
+    mesh = mesh_of(trimesh.creation.box(extents=[.4, .4, 1]))
+    row = neck_candidate()
+    row.joints[4:8, 0] = .024
+    other = row.joints[4:8].copy()
+    other[:, 0] = -.026
+    if extra_joint:
+        other = np.insert(other, 1, other[:2].mean(0), axis=0)
+    paired = candidate(0, np.vstack([row.joints, other]),
+                       [*row.parents, 9, *range(11, 10 + len(other))])
+    surface, (old,), _ = ranking(mesh, paired)
+    assert old.parts["detour_depth"] == 0
+    new, edits = repair(surface, old, [old], lambda: None)
+    assert "reattach_central_chains" not in edits
+    np.testing.assert_array_equal(new.asset.parents, paired.parents)
+
+
+def test_existing_axial_chain_prevents_a_second_trunk():
+    mesh = mesh_of(trimesh.creation.box(extents=[.4, .4, 1]))
+    row = neck_candidate()
+    row = candidate(0, np.vstack([row.joints, [0, 0, .1], [0, 0, .25]]),
+                    [*row.parents, 10, 11])
+    _, (old,), _ = ranking(mesh, row)
+    assert old.parts["detour_depth"] == 0
+
+
+def test_reversed_stub_is_skipped_in_favor_of_direct_attachment():
+    mesh = mesh_of(trimesh.creation.box(extents=[.4, .4, 1]))
+    row = neck_candidate()
+    row.joints[10] = [0, .18, -.02]  # On the center plane, but a 122 degree turn.
+    surface, (old,), _ = ranking(mesh, row)
+    new, edits = repair(surface, old, [old], lambda: None)
+    assert "reattach_central_chains" in edits
+    assert new.asset.parents[4] == 1
+    np.testing.assert_array_equal(new.asset.joints[10], row.joints[10])
+
+
+def test_reversed_continuation_retains_penalty_without_reparenting():
+    mesh = mesh_of(trimesh.creation.box(extents=[.4, .4, 1]))
+    row = neck_candidate()
+    row.joints[5] = [.01, -.10, .025]
+    surface, (old,), _ = ranking(mesh, row)
+    new, edits = repair(surface, old, [old], lambda: None, completion_only=True)
+    assert not edits and new.parts["detour_depth"] == 4
+    np.testing.assert_array_equal(new.asset.parents, row.parents)
+
+
+def test_long_floating_chain_is_penalized_but_not_a_single_tip(trunk):
+    points = [[-.9, 0, 0], [0, 0, 0], [.9, 0, 0],
+              [0, .4, 0], [.2, .4, 0], [.4, .4, 0], [.6, .4, 0]]
+    floating = candidate(0, points, [-1, 0, 1, 1, 3, 4, 5])
+    tip = candidate(1, points[:4], [-1, 0, 1, 1])
+    _, (winner, bad), _ = ranking(trunk, floating, tip)
+    assert winner.index == 1 and not winner.chain_defect
+    assert bad.parts["exterior_depth"] == 3 and "exterior_chain" in bad.warnings
+
+
 def test_redundant_cross_link_tip_merges_into_existing_sibling(trunk):
     row = candidate(0, [[0, 0, 0], [.04, 0, .05], [-.04, 0, .05], [-.04, 0, .05]],
                     [-1, 0, 0, 1])

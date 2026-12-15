@@ -88,6 +88,7 @@ class Prediction:
     skin: Any = None
     index: int = 0
     quality: dict | None = None
+    chain_defect: bool = False
 
 
 def _predictions(candidates, mesh, cancellation, request_id, species=None):
@@ -127,7 +128,7 @@ def _predictions(candidates, mesh, cancellation, request_id, species=None):
             result.parts["regional_legs"] = regions.coverage(region, result.asset)
             if result.parts["regional_legs"] < 4:
                 result.warnings.append("incomplete_regional_coverage")
-    repaired.sort(key=lambda pair: (-pair[0].parts.get("regional_legs", 0), pair[0].key))
+    repaired.sort(key=lambda pair: pair[0].key)
     logger.debug("[%s] skeleton ranking=%s excluded=%s", request_id,
                  [(r.index, r.score, r.parts) for r, _ in repaired], excluded)
     for result, repairs in repaired:
@@ -137,7 +138,8 @@ def _predictions(candidates, mesh, cancellation, request_id, species=None):
         if region:
             quality["regional_legs"] = result.parts["regional_legs"]
         logger.info("[%s] candidate=%d quality=%s", request_id, result.index, quality)
-        yield Prediction(asset, index=result.index, quality=quality), surface
+        yield Prediction(asset, index=result.index, quality=quality,
+                         chain_defect=result.chain_defect > 0), surface
 
 
 def select_candidate(candidates: list[Candidate], mesh, *, species=None) -> Prediction:
@@ -455,7 +457,7 @@ def export_best(context, candidates, gen, reporter, *, auto_ground=None):
     reporter.report(85, "scoring skeletons")
     fallback = None
     for prediction, surface in _predictions(candidates, mesh, cancellation, request_id, gen.species):
-        complete = prediction.quality.get("regional_legs") == 4
+        complete = prediction.quality.get("regional_legs") == 4 and not prediction.chain_defect
         if fallback and not complete:
             break
         try:
