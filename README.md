@@ -16,7 +16,7 @@
 
 This is the [marklalon/SkinTokens fork](https://github.com/marklalon/SkinTokens) of [VAST-AI-Research/SkinTokens](https://github.com/VAST-AI-Research/SkinTokens). The paper, project page, hosted demo and pretrained weights linked above belong to the upstream project; they do not describe or demonstrate this fork's serving behavior.
 
-This fork focuses on inference: native GLB/glTF I/O without Blender, a WebSocket service with separate CPU/GPU workers and continuous batching, CUDA-graph decoding, and compact rig payloads that clients apply to the original asset while keeping its materials and textures. `demo.py` is CLI-only; the local Gradio UI has been removed. Training and GRPO launchers are not included.
+This fork focuses on inference: native GLB/glTF I/O without Blender, a WebSocket service with separate CPU/GPU workers and per-request batching, CUDA-graph decoding, and compact rig payloads that clients apply to the original asset while keeping its materials and textures. `demo.py` is CLI-only; the local Gradio UI has been removed. Training and GRPO launchers are not included.
 
 SkinTokens is the successor to [UniRig](https://github.com/VAST-AI-Research/UniRig) (SIGGRAPH '25). While UniRig uses separate stages for skeleton prediction and skinning, SkinTokens unifies both into a single autoregressive sequence via learned discrete skin tokens.
 
@@ -43,7 +43,7 @@ See the [project page](https://zjp-shadow.github.io/works/SkinTokens/) for the f
 ## 📦 Installation
 
 ### Prerequisites
-- **Hardware**: An NVIDIA GPU is recommended for inference and required for CUDA-graph decoding and continuous batching. VRAM use depends on the mesh, skeleton, worker count and active batch size; the upstream 14 GB requirement is not a measured minimum for this fork. A CPU fallback is available with `SKINTOKENS_DEVICE=cpu`, without CUDA acceleration.
+- **Hardware**: An NVIDIA GPU is recommended for inference and required for CUDA-graph decoding. VRAM use depends on the mesh, skeleton, worker count and active batch size; the upstream 14 GB requirement is not a measured minimum for this fork. A CPU fallback is available with `SKINTOKENS_DEVICE=cpu`, without CUDA acceleration.
 - **Software**:
   - Python >= 3.11
   - A driver compatible with the installed PyTorch CUDA build (the commands below use CUDA 12.8). A local CUDA toolkit is needed when building CUDA extensions such as optional flash-attn.
@@ -105,6 +105,13 @@ The upstream [Hugging Face Space](https://huggingface.co/spaces/VAST-AI/SkinToke
 
 ### WebSocket Server and Python Client
 
+> **Stage 1 of the [inference refactor](docs/inference-refactor.md)** supports
+> skeleton JSON only. Use `--skeleton-only`. The server picks the first valid
+> candidate in seed order until scoring is added. Rig and GLB requests are
+> rejected before upload until procedural skinning is available. The rig
+> protocol below remains documented for existing deployments. Use `demo.py`
+> for offline model-generated skin weights.
+
 ```sh
 python serve.py
 ```
@@ -114,7 +121,7 @@ The server listens on port 8087 by default. `GET /health` reports readiness and 
 Health `status` is `"ok"` while requests can be admitted and `"busy"` when `admitted >= max_admitted` (both HTTP 200). It returns `"loading"` with HTTP 503 while the worker pools are unavailable. The separate `working` boolean indicates active generation work (`active_jobs > 0`), even when there is still queue capacity. In `pool` and `cpu_pool`, `working` is the number of workers running a job.
 
 ```sh
-python skintokens_client.py --server 127.0.0.1:8087 --input examples/giraffe.glb --output results/giraffe.glb
+python skintokens_client.py --server 127.0.0.1:8087 --input examples/giraffe.glb --skeleton-only --output results/giraffe.json
 ```
 
 The client needs `websockets` (included via `uvicorn[standard]`), NumPy, SciPy and this repository's `src` package, but no PyTorch or GPU on the client machine. By default it requests a compact rig payload and adds the rig to the original asset, preserving materials and textures. For GLB inputs it uploads a reduced geometry-only representation; the original file stays on the client for reconstruction.
@@ -170,7 +177,7 @@ Check `http://127.0.0.1:8087/health`, then run the client on the host:
 
 ```powershell
 python skintokens_client.py --server 127.0.0.1:8087 `
-  --input examples/giraffe.glb --output results/giraffe.glb
+  --input examples/giraffe.glb --skeleton-only --output results/giraffe.json
 ```
 
 For local Python execution, paths can be overridden with `SKINTOKENS_MODEL_ROOT`,
@@ -178,9 +185,8 @@ For local Python execution, paths can be overridden with `SKINTOKENS_MODEL_ROOT`
 checkpoint references such as `experiments/...` portable between host training
 and containers.
 
-Requests default to one sample. Compose allows up to four samples per request
-(`SKINTOKENS_MAX_NUM_SAMPLES=4`), while standalone `serve.py` allows one by
-default. CUDA cache release is enabled. To disable it for a one-off container:
+Each request delivers one result. The server sets the candidate count.
+CUDA cache release is enabled. To disable it for a one-off container:
 
 ```powershell
 docker compose run --rm --service-ports -e SKINTOKENS_EMPTY_CACHE_AFTER_INFERENCE=0 skintokens
@@ -194,7 +200,7 @@ currently literal values.
 
 The server runs each request in three stages on two pools of worker
 processes: a CPU worker parses the upload and samples its point clouds, a GPU
-worker samples the rig, and a CPU worker exports the result. The CPU and GPU
+worker generates skeleton candidates, and a CPU worker exports the result. The CPU and GPU
 stages of different requests overlap: while one request is on the GPU, the
 next is parsed and the previous one exported. Each GPU worker has its own copy
 of the model; `SKINTOKENS_WORKERS` (default 1) sets the number of GPU workers
@@ -204,41 +210,29 @@ no model and see no GPU. A request waiting for a stage queues (exports ahead of
 new parses; then by the priority [the relay](#accounts-and-credits) gives it,
 else in FIFO order) and receives `queue_ahead` heartbeats. Each GPU
 worker holds its own model weights and KV caches; memory use grows with active
-slots and skin decoding. Measure concurrent throughput on your hardware with:
+candidate rows. Measure concurrent throughput on your hardware with:
 
 ```powershell
-python load_test.py run --server http://127.0.0.1:8087 --concurrency 4 --requests 12 --out "$env:TEMP/skintokens-after.json"
+python load_test.py run --output-format skeleton --server http://127.0.0.1:8087 --concurrency 4 --requests 12 --out "$env:TEMP/skintokens-after.json"
 python load_test.py compare "$env:TEMP/skintokens-before.json" "$env:TEMP/skintokens-after.json"
 ```
 
 Save a baseline report as `skintokens-before.json` in the same temporary
 directory before changing the server configuration and running the comparison.
 
-A GPU worker batches its requests continuously
-(`src/model/batch_decode.py`). It takes up to `SKINTOKENS_BATCH_SLOTS`
-(default 4; 1, 2, 3 or 4) requests at once and decodes their point clouds
-together, one per slot. A request joins as soon as a slot frees and leaves
-when its rig ends, without waiting for the others. Each sample consumes a
-decode row, so a multi-sample request may occupy several slots. Batching can
-improve throughput; speedup depends on hardware and workload.
-Each batch size's decode step is captured once as a CUDA graph. The decode
-batch matches the number of active rows: three rows use batch 3, even with
-four slots configured.
-`SKINTOKENS_BATCH_SLOTS=0`, or fast decode off, or a CPU device, serves one
-request at a time through `transformers`' `generate`, as before.
+A GPU worker runs one request at a time. `SKINTOKENS_BATCH_SLOTS` sets the
+number of candidate point clouds drawn from that request (1–4, default 4).
+The CUDA decoder prefills them together, then replays graphs sized to the
+remaining rows. Free rows stay unused until the next request. With fast
+decode off or no CUDA decoder, Transformers generates the same number of
+candidates in one batch. Legacy `SKINTOKENS_BATCH_SLOTS=0` selects a single
+candidate via Transformers. Health reports the width in `candidate_count`
+and the total request capacity of ready GPU workers in `pool.slots`.
 
-Start with one worker per GPU: additional workers duplicate model memory and
-split requests that could otherwise share a batch. Benchmark before increasing
-the worker count.
-
-With continuous batching, `SKINTOKENS_FUSE_SKELETON=1` (default) captures
-additional CUDA graphs with combined QKV and gate/up projections for Qwen3.
-Only decode steps where every active row requested `skeleton_only` use them.
-Prefill, mixed batches, full rigs and the local demo keep their original
-operators. The extra graphs and packed weights increase startup time and GPU
-memory use. Floating-point rounding can change coordinates and subsequent
-token choices. Set `SKINTOKENS_FUSE_SKELETON=0` before starting the worker to
-disable this optimization.
+`SKINTOKENS_FUSE_SKELETON=1` (default) captures additional CUDA graphs with
+combined QKV and gate/up projections for Qwen3 skeleton decoding. Prefill
+and the local demo keep their original operators. The extra graphs and
+packed weights increase startup time and GPU memory use.
 
 With `SKINTOKENS_FAST_DECODE_BACKEND=inductor` (the Compose default), the
 step is compiled before it is captured: startup takes longer, but each step
@@ -248,14 +242,9 @@ output volume (`TORCHINDUCTOR_CACHE_DIR`, `TRITON_CACHE_DIR` under
 `SKINTOKENS_FAST_DECODE_BACKEND=cudagraphs`, which does not require Triton.
 
 > [!NOTE]
-> Results are not exactly reproducible under batching. Decoding is greedy,
-> and the kernels that compute a row depend on how many other rows decode
-> beside it, so a near-tie between two tokens (in practice, two adjacent
-> coordinate bins) can go either way and the same input and `seed` may give
-> a slightly different rig depending on the server's load.
-> `SKINTOKENS_DETERMINISTIC` does not remove this. Without batching
-> (`SKINTOKENS_BATCH_SLOTS=0`), use `SKINTOKENS_DETERMINISTIC=1` for
-> reproducibility across workers and restarts on the same hardware/software stack.
+> Candidate seeds derive from the request seed and row index. For comparisons,
+> keep batch width, backend, hardware and library versions fixed. Changes to
+> floating-point rounding can alter greedy token choices.
 
 With fast decode on (the default) each decode step replays a CUDA graph, and
 these switches control the rest of the step (defaults shown; set them to
@@ -267,7 +256,7 @@ compare or to fall back):
 | `SKINTOKENS_GPU_GRAMMAR` | `1` | Enforce the rig-token grammar with GPU state tensors instead of copying the sequence to the CPU every token. |
 | `SKINTOKENS_GRAMMAR_COMPILE` | `1` with CUDA + Triton | Fuse the grammar step (state update and logit mask) into one compiled function. |
 | `SKINTOKENS_DEFERRED_STOP` | `1` | Check for the end of generation one step late on CUDA, so the host never waits for the GPU between tokens. |
-| `SKINTOKENS_DETERMINISTIC` | `0` | Set to `1` for deterministic kernels, at a performance cost. Without batching (`SKINTOKENS_BATCH_SLOTS=0`), this supports seed reproducibility across workers and restarts on the same hardware/software stack. With batching, results still depend on the other rows in the batch. Off, a seed only supports reproducibility within one worker process with the same execution path. |
+| `SKINTOKENS_DETERMINISTIC` | `0` | Enable deterministic kernels at a performance cost. Keep the same execution path when comparing seeds. |
 
 `/dev/shm` can be adjusted with
 the `shm_size` field in `docker-compose.yml` (currently `1gb`); there is no
@@ -291,7 +280,7 @@ WebSocket API take those and `output`, the result format:
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `--skeleton-only` (WebSocket `skeleton_only`) | false | Stop at the skeleton EOS and export JSON. Skips Skin VAE conditioning, skin token generation, weight decoding and interpolation. |
-| `--num-samples` (WebSocket: `num_samples`) | 1 | Rigs per input. The server rejects values above `SKINTOKENS_MAX_NUM_SAMPLES` (standalone default: 1; Compose: 4; configurable from 1 to 8). Each sample uses its own point sampling; different rigs are not guaranteed. The local CLI only enforces a minimum of 1. |
+| `--num-samples` (WebSocket `num_samples`) | 1 | The server accepts only 1 for compatibility. The offline demo can still generate multiple samples. |
 | `--seed` (WebSocket: `seed`) | random | Seed for point sampling, in `[0, 2**63)`. Without it a random seed is printed by the CLI/client and returned in every server `done` message. Exact rig reproducibility also depends on deterministic kernels, the execution path and batching, as described above. |
 | `--output-format` (WebSocket: `output`) | `rig` | What the server sends: `rig`, a rig payload that the client turns into the uploaded file with the skeleton and skin added (see [Server Results: Rig Payloads](#server-results-rig-payloads)); or `glb`, the server's skinned-mesh-only GLB, served only with `SKINTOKENS_ENABLE_GLB_OUTPUT=1`. |
 
@@ -345,13 +334,12 @@ supports in `output_formats`. The whole GLB (`"output": "glb"`) is served only
 when the server sets `SKINTOKENS_ENABLE_GLB_OUTPUT=1`; any other request is
 refused before its upload.
 
-By default, a result has one `done` message followed by one binary message
-holding all samples.
+The current server sends one `done` message followed by one binary message.
 
 ```
-server -> {"stage": "done", "num_samples": 2, "payload_sizes": [1200, 1350],
-           "payload_size": 2550, "format": "rig", "seed": 7, …}
-server -> <binary: the payloads joined in sample order>
+server -> {"stage": "done", "num_samples": 1, "payload_sizes": [1200],
+           "payload_size": 1200, "format": "skeleton", "seed": 7, …}
+server -> <binary: UTF-8 skeleton JSON>
 ```
 
 - With `"accept_result_chunks": true`, rig results larger than 256 KiB include
@@ -390,9 +378,7 @@ The server starts only with `SKINTOKENS_RELAY_SECRET`, or with
 stops it at startup. The settings of the old charges API
 (`SKINTOKENS_BILLING`, `SKINTOKENS_SITE_URL`, `SKINTOKENS_SERVICE_KEY`,
 `SKINTOKENS_SITE_TIMEOUT_SEC`, `SKINTOKENS_CHARGE_HEARTBEAT_SEC`) are no longer
-read; a warning names any still set. Paid plans allow up to four samples per
-request, so a standalone server needs `SKINTOKENS_MAX_NUM_SAMPLES=4` (Compose
-sets it).
+read; a warning names any still set.
 
 Unless access is open, clients never reach the server directly: the website
 relays their requests after checking who is asking, and signs each, the

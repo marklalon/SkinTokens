@@ -236,10 +236,11 @@ async def _run(args) -> None:
 
     payload = {
         "filename": filename,
-        "num_samples": args.num_samples,
         "seed": args.seed,
         "output": args.output_format,
     }
+    if args.num_samples != 1:  # Legacy servers only.
+        payload["num_samples"] = args.num_samples
     if skeleton_only:
         payload["skeleton_only"] = True
     if token := getattr(args, "access_token", None):
@@ -345,12 +346,10 @@ def main() -> None:
     parser.add_argument("--server", default="127.0.0.1:8087", metavar="HOST:PORT",
                         help="Server IP or hostname and port (default: 127.0.0.1:8087)")
 
-    parser.add_argument("--num-samples", type=int, default=1,
-                        help="Rigs to generate, each from a different point sampling of the mesh "
-                             "(limited by server SKINTOKENS_MAX_NUM_SAMPLES, default: 1)")
+    parser.add_argument("--num-samples", type=int, choices=(1,), default=1,
+                        help="Compatibility option. The server delivers one result.")
     parser.add_argument("--seed", type=int, default=None,
-                        help="Seed for the point sampling; the same seed and --num-samples reproduce the same "
-                             "outputs (default: random, printed after the run)")
+                        help="Seed for point sampling (default: random, printed after the run)")
 
     parser.add_argument("--skeleton-only", action="store_true", help="Request joint hierarchy JSON in input coordinates")
     parser.add_argument("--output-format", choices=("rig", "glb"), default="rig",

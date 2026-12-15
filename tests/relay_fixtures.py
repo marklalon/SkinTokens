@@ -68,7 +68,7 @@ class StubPool:
     """Both worker pools in one, whose waiting and outcome the test controls."""
 
     def __init__(self):
-        self.info = {"predict_transform": None}
+        self.info = {"predict_transform": None, "candidate_count": 4}
         self.submissions = []  # (stage, priority)
         self.samples = None  # the number of outputs, else the request's num_samples
         self.make_payload = payload

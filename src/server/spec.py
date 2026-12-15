@@ -60,13 +60,26 @@ def object_to_bytes(t):
 def bytes_to_object(b, map_location=None):
     return torch.load(io.BytesIO(b), weights_only=False, map_location=map_location)
 
+def _skeleton_checkpoint(weights):
+    """Preserve the complete token layout without constructing a skin VAE."""
+    vocab, hidden = weights["transformer.model.embed_tokens.weight"].shape
+    if weights["transformer.lm_head.weight"].shape != (vocab, hidden):
+        raise ValueError("checkpoint embedding and output vocabulary disagree")
+    for key in list(weights):
+        if key.startswith("vae."):
+            del weights[key]
+    return {"skeleton_vocab_size": vocab}
+
+
 def get_model(
     ckpt_path: str,
     hf_path: Optional[str]=None,
     device: Optional[str]=None,
+    *, skeleton_only: bool=False,
 ) -> TokenRig:
     device = device or os.environ.get("SKINTOKENS_DEVICE", "cuda")
-    model = TokenRig.load_from_system_checkpoint(checkpoint_path=ckpt_path)
+    model = TokenRig.load_from_system_checkpoint(
+        checkpoint_path=ckpt_path, state_adapter=_skeleton_checkpoint if skeleton_only else None)
     if hf_path is not None:
         from transformers import AutoModel
         a = AutoModel.from_pretrained(
@@ -82,8 +95,9 @@ def get_model(
     # Inference never encodes a skin (generate() only encodes the shape
     # condition and decodes skin tokens), so the VAE's skin encoder is
     # training-only weight; dropped after the strict checkpoint load.
-    model.vae.model.encoder = None
-    model.vae.model.quant = None
+    if not skeleton_only:
+        model.vae.model.encoder = None
+        model.vae.model.quant = None
 
     model = model.to(device)
     if hasattr(model.transformer, "config") and hasattr(model.transformer.config, "use_cache"):

@@ -126,3 +126,18 @@ def test_websocket_hides_invalid_limit_configuration(monkeypatch, tmp_path):
     assert "skintokens" not in message["message"].lower()
     dump = next((tmp_path / "dump").glob("*/*/traceback.txt"))
     assert "SKINTOKENS_INPUT_MAX_NODES" in dump.read_text(encoding="utf-8")
+
+
+def test_skeleton_only_worker_advertises_and_checks_format_before_upload(monkeypatch):
+    pool = SimpleNamespace(status=lambda: {"workers": 1, "queued": 0},
+                           info={"output_formats": ["skeleton"]})
+    serve.state.pool = serve.state.cpu_pool = pool
+    monkeypatch.setattr(serve.config, "BATCH_SLOTS", 3)
+    body = get("/health").json()
+    assert body["candidate_count"] == 3
+    assert body["output_formats"] == ["skeleton"]
+    with TestClient(serve.app).websocket_connect("/ws/generate") as ws:
+        ws.send_json({"filename": "mesh.glb"})
+        message = ws.receive_json()
+        assert message["stage"] == "error"
+        assert "skeleton_only=true" in message["message"]

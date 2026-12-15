@@ -53,7 +53,7 @@ def output_root(monkeypatch, tmp_path):
 
 
 class FourSamples(GenParams):
-    """The parameters of a server allowing four samples, as Compose does."""
+    """Exercise legacy multi-payload framing with an older server contract."""
     num_samples: int = Field(default=1, ge=1, le=4)
 
 
@@ -439,3 +439,13 @@ def test_client_saves_skeleton_without_rebuilding_glb(pool, tmp_path):
 
     asyncio.run(run())
     assert (tmp_path / "out.json").read_bytes() == payload(0)
+
+
+def test_load_test_can_request_skeleton_json(pool):
+    async def run():
+        async with uvicorn_server() as (_, port):
+            return await load_test.one_request(
+                f"127.0.0.1:{port}", "mesh.glb", UPLOAD, 1, "skeleton", time.perf_counter())
+
+    result = asyncio.run(run())
+    assert result["ok"] and result["output_size"] == len(payload(0))

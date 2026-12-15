@@ -244,7 +244,7 @@ class SamplingProgressCriteria(StoppingCriteria):
 
 class TokenRig(ModelSpec):
 
-    def __init__(self, model_config, transform_config, tokenizer_config=None):
+    def __init__(self, model_config, transform_config, tokenizer_config=None, *, skeleton_vocab_size=None):
         assert tokenizer_config is not None
         super().__init__(model_config=model_config, transform_config=transform_config, tokenizer_config=tokenizer_config)
         
@@ -259,13 +259,15 @@ class TokenRig(ModelSpec):
         self.skin_warmup_start_epoch: int = cfg.get('skin_warmup_start_epoch', 0)
         self.skin_warmup_end_epoch: int = cfg.get('skin_warmup_end_epoch', -1)
 
-        pretrained_vae = str(resolve_model_path(cfg['pretrained_vae']))
-        self.model_config['pretrained_vae'] = pretrained_vae
-        self.vae = SkinVAEModel.load_from_system_checkpoint(pretrained_vae).to(torch.bfloat16)
-        for param in self.vae.parameters():
-            param.requires_grad_(False)
-        self.vae.eval()
-        
+        self.vae = None
+        if skeleton_vocab_size is None:
+            pretrained_vae = str(resolve_model_path(cfg['pretrained_vae']))
+            self.model_config['pretrained_vae'] = pretrained_vae
+            self.vae = SkinVAEModel.load_from_system_checkpoint(pretrained_vae).to(torch.bfloat16)
+            for param in self.vae.parameters():
+                param.requires_grad_(False)
+            self.vae.eval()
+
         self.mesh_encoder = get_mesh_encoder(**cfg['mesh_encoder'])
         
         assert (
@@ -276,7 +278,12 @@ class TokenRig(ModelSpec):
         
         self.tokenizer: Tokenizer = get_tokenizer(**tokenizer_config)
         # (tokenizer codebook, fsq vae codebook)
-        self.vocab_size = self.tokenizer.vocab_size + self.vae.vocab_size + 1
+        if skeleton_vocab_size is None:
+            self.vocab_size = self.tokenizer.vocab_size + self.vae.vocab_size + 1
+        else:
+            if skeleton_vocab_size <= self.tokenizer.vocab_size + 1:
+                raise ValueError("checkpoint has no room for skin codes and final EOS")
+            self.vocab_size = skeleton_vocab_size
         self.eos = self.vocab_size - 1
         
         _d = cfg['llm'].copy()
@@ -286,7 +293,6 @@ class TokenRig(ModelSpec):
         if LLM_LOCAL_DIR.exists():
             _d['pretrained_model_name_or_path'] = str(LLM_LOCAL_DIR)
         llm_config = AutoConfig.from_pretrained(**_d)
-        self.vocab_size = self.tokenizer.vocab_size + self.vae.vocab_size + 1
         llm_config.dtype = torch.bfloat16
         llm_config.pre_norm = True
         self.llm_config = llm_config
@@ -406,7 +412,8 @@ class TokenRig(ModelSpec):
         Decoding is fixed to greedy single-beam search, so a result depends only
         on its point cloud (and the batch size S, through kernel selection).
         """
-        assert isinstance(self.vae.model, SkinFSQCVAEModel)
+        if not skeleton_only and (self.vae is None or not isinstance(self.vae.model, SkinFSQCVAEModel)):
+            raise ValueError("full generation requires a skin VAE")
         if skeleton_only and skeleton_tokens is not None:
             raise ValueError("skeleton_only expects a mesh without a supplied skeleton")
         fixed = FIXED_DECODING_KWARGS & kwargs.keys()
@@ -444,17 +451,17 @@ class TokenRig(ModelSpec):
         if progress_callback is not None:
             max_new_tokens = int(gen_kwargs.get("max_new_tokens") or 240)
             estimated_total_tokens = max(240, min(max_new_tokens, 512))
-            gen_kwargs['stopping_criteria'] = StoppingCriteriaList([
+            gen_kwargs.setdefault('stopping_criteria', StoppingCriteriaList()).append(
                 SamplingProgressCriteria(
                     progress_callback=progress_callback,
                     tokenizer=self.tokenizer,
                     final_eos_token_id=self.eos,
-                    tokens_per_skin=self.tokens_per_skin,
+                    tokens_per_skin=None if skeleton_only else self.tokens_per_skin,
                     start_tokens=start_tokens[0],
                     estimated_total_tokens=estimated_total_tokens,
-                    grammar=grammar,
+                    grammar=None if skeleton_only else grammar,
                 )
-            ])
+            )
 
         results = self.transformer.generate(
             inputs_embeds=inputs_embeds,
@@ -557,11 +564,7 @@ class TokenRig(ModelSpec):
         if return_decode_dict:
             return res
         if skeleton_only:
-            ids = output_ids.detach().cpu().numpy()
-            ends = np.flatnonzero(ids == self.tokenizer.eos)
-            if not len(ends):
-                raise GenerationError("generation ended before the skeleton was complete")
-            res.detokenize_output = self.tokenizer.detokenize(ids=ids[:ends[0] + 1])
+            res.detokenize_output = self.detokenize_skeleton(output_ids.detach().cpu().numpy())
             return res
         d = decode(
             cond=cond,
@@ -576,6 +579,13 @@ class TokenRig(ModelSpec):
         res.skin_pred = d['skin_pred']
         res.detokenize_output = d['detokenize_output']
         return res
+
+    def detokenize_skeleton(self, ids: np.ndarray) -> DetokenizeOutput:
+        """Decode one row independently, ignoring padding after skeleton EOS."""
+        ends = np.flatnonzero(ids == self.tokenizer.eos)
+        if not len(ends):
+            raise GenerationError("generation ended before the skeleton was complete")
+        return self.tokenizer.detokenize(ids=ids[:ends[0] + 1])
 
     def attach_asset(self, res: TokenRigResult, asset: Asset, sampled_vertices: np.ndarray,
                      interpolate_skin: bool=True, skeleton_only=False) -> TokenRigResult:

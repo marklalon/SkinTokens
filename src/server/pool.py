@@ -2,10 +2,9 @@
 
 A :class:`WorkerPool` runs a fixed number of worker processes
 (:mod:`src.server.worker`), each owning a copy of the model. A worker runs
-one request at a time, or as many as the ``slots`` its load reported (a
-continuous-batching GPU worker, :mod:`src.server.pipeline`), so up to the
-pool's total slots requests run in parallel: their parsing, GPU inference
-and export never wait on one another. The pool is sized as
+one request at a time by default. SkinTokens uses this default for both
+pools. Candidate rows are internal to a GPU job. Other services may report
+multiple request slots through their load hook. The pool is sized as
 *per-GPU workers* times the number of visible GPUs: workers are pinned to the
 cards round-robin (each sees its one GPU as ``cuda:0``). Requests wait for a
 free slot, higher ``priority`` first and in FIFO order within one, and go to

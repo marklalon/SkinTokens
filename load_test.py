@@ -5,9 +5,7 @@ input files, from N concurrent clients. For each request it records the latency,
 the time spent waiting for a worker, and a hash of the output.
 
 Every request uses a fixed seed (``--seed`` plus its index in the run).
-Without continuous batching (``SKINTOKENS_BATCH_SLOTS=0``), the same input and
-seed should produce identical bytes at any concurrency on one build. With
-batching, a few pairs may differ (see the README's note on reproducibility).
+Compare runs with the same server candidate width and decode backend.
 ``compare`` reports any (input, seed) pair whose hashes differ across the
 reports it is given.
 
@@ -16,7 +14,7 @@ Usage::
     python load_test.py                          # defaults: --concurrency 1,4 --requests 12,24
     python load_test.py --concurrency 1,2,4 --requests 8
     python load_test.py --label baseline --out baseline.json
-    python load_test.py --save-outputs outputs/glbs
+    python load_test.py --output-format rig --save-outputs outputs/glbs
     python load_test.py compare baseline.json after.json
 
 It sends no access token, so it is for servers in open access.
@@ -130,8 +128,12 @@ async def one_request(server: str, name: str, data: bytes, seed: int, output: st
                                       max_size=None, open_timeout=30,
                                       compression=None) as ws:
             try:
-                await ws.send(json.dumps({"filename": Path(name).name, "seed": seed,
-                                          "output": output}))
+                header = {"filename": Path(name).name, "seed": seed}
+                if output == "skeleton":
+                    header["skeleton_only"] = True
+                else:
+                    header["output"] = output
+                await ws.send(json.dumps(header))
                 await ws.send(data)
             except websockets.ConnectionClosed:
                 pass  # Refused mid-upload: the error frame is read below.
@@ -158,6 +160,9 @@ async def one_request(server: str, name: str, data: bytes, seed: int, output: st
                     if "wait_sec" not in row and message.get("progress", 0) >= INFERENCE_START_PERCENT:
                         row["wait_sec"] = round(now, 3)
                 elif stage == "done":
+                    if output == "skeleton" and message.get("format") != "skeleton":
+                        row["error"] = "expected a skeleton result"
+                        break
                     sizes = message.get("payload_sizes") or []
                 elif stage in ("error", "cancelled"):
                     row["error"] = message.get("message") or f"server sent {stage}"
@@ -371,7 +376,7 @@ def main() -> int:
     run.add_argument("--seed", type=int, default=0,
                      help="Base seed; request i of a level uses seed + i")
     run.add_argument("--draw-seed", type=int, default=0, help="Seed of the random input draw")
-    run.add_argument("--output-format", choices=("rig", "glb"), default="rig",
+    run.add_argument("--output-format", choices=("skeleton", "rig", "glb"), default="skeleton",
                      help="Result format to request (glb needs SKINTOKENS_ENABLE_GLB_OUTPUT=1)")
     run.add_argument("--label", help="Name stored in the report and shown in progress lines")
     run.add_argument("--out", help="Save the JSON report here (console only if omitted)")

@@ -77,7 +77,7 @@ class ModelSpec(pl.LightningModule, ABC):
     
 
     @classmethod
-    def load_from_system_checkpoint(cls, checkpoint_path: str, strict: bool=True, **kwargs):
+    def load_from_system_checkpoint(cls, checkpoint_path: str, strict: bool=True, *, state_adapter=None, **kwargs):
         checkpoint_path = str(resolve_model_path(checkpoint_path))
         ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         state_dict = ckpt['state_dict']
@@ -96,10 +96,14 @@ class ModelSpec(pl.LightningModule, ABC):
             if k.startswith("model."):
                 k = k[len("model.") :]
             new_state_dict[k] = v
+        # Optional inference variants can prune weights and derive constructor
+        # arguments before strict loading of the remaining checkpoint.
+        init_kwargs = state_adapter(new_state_dict) if state_adapter else {}
         model = cls(
             model_config=model_config,
             transform_config=transform_config,
             tokenizer_config=tokenizer_config,
+            **init_kwargs,
         )
         missing, unexpected = model.load_state_dict(new_state_dict, strict=strict)
         if missing or unexpected:

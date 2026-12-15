@@ -432,3 +432,26 @@ def test_projection_capture_restores_model_on_failure(model, monkeypatch):
         decoder.capture(fuse_skeleton=True)
     assert "forward" not in vars(model.transformer.model.layers[0].self_attn.q_proj)
     assert "forward" not in vars(model.transformer.model.layers[0].mlp.up_proj)
+
+
+def test_skeleton_batch_prefills_once_and_resets_pending_rows(model):
+    decoder = BatchDecoder(model, 4, 24, prompt_length=PROMPT + 2)
+    decoder.capture(fuse_skeleton=True)
+    embeds, starts = zip(*(make_prompt(model, i) for i in range(4)))
+    calls = []
+
+    def observe(module, args, kwargs):
+        calls.append(kwargs["inputs_embeds"].shape[0])
+
+    with model.transformer.register_forward_pre_hook(observe, with_kwargs=True):
+        decoder.insert_batch(range(4), torch.stack(embeds), starts, skeleton_only=True)
+    assert calls == [4]
+    decoder.step()  # leave an asynchronous status snapshot in flight
+    decoder.reset()
+    assert decoder.free == 4
+    decoder.insert_batch(range(4), torch.stack(embeds), starts, skeleton_only=True)
+    finished, _ = run_rows(decoder, {})
+    assert sorted(finished) == list(range(4))
+    for ids in finished.values():
+        assert len(ids) == 24 or ids[-1] == model.tokenizer.eos
+        assert model.tokenizer.eos not in ids[:-1]

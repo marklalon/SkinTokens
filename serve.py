@@ -7,13 +7,11 @@ model. A request runs in three stages on two pools of worker processes
 overlap:
 
 1. ``prepare`` on a CPU worker: parse the upload, sample the point clouds.
-2. ``infer`` on a GPU worker: sample the rig, interpolate its skin.
-3. ``export`` on a CPU worker: build the rig payload or GLB.
+2. ``infer`` on a GPU worker: generate one batch of skeleton candidates.
+3. ``export`` on a CPU worker: select and export one result.
 
-Each GPU worker has its own copy of the model resident in VRAM and runs up
-to ``SKINTOKENS_BATCH_SLOTS`` (1, 2, 3 or 4) requests' inference at once, decoding
-their point clouds together with continuous batching (``src/server/pipeline.py``);
-the GPU pool runs ``SKINTOKENS_WORKERS`` workers **on each** visible GPU
+Each GPU worker runs one request at a time, with up to four candidate rows.
+The GPU pool runs ``SKINTOKENS_WORKERS`` workers **on each** visible GPU
 (pinned round-robin, each worker sees its card as ``cuda:0``). The CPU workers (``SKINTOKENS_CPU_WORKERS``) load no model and
 see no GPU (``src/server/stages.py``). So with one GPU worker, the next
 request is parsed while the current one is on the GPU, and the previous one
@@ -21,12 +19,8 @@ is exported meanwhile. A request waits for each stage's free worker (exports
 ahead of new parses; then by the priority MotionCrossOL's relay gives it,
 else in FIFO order) and gets a once-per-second queue heartbeat meanwhile.
 
-Clients submit a 3D file (GLB/GLTF) and receive, over WebSocket, a rig payload
-(skeleton and skin only; the client adds it to the file it uploaded, see
-``src/rig_package/glb_io/rig_payload.py``) or, if enabled, the whole rigged
-GLB. All samples of a request come in one binary frame, so a result is
-delivered whole or not at all. See ``src/server/pipeline.py`` for the model
-side (and a note on how far results are reproducible).
+Clients submit a 3D file (GLB/glTF) and receive one result over WebSocket.
+The CPU worker reports available export formats at startup.
 
 MotionCrossOL bills the requests in its relay: it reserves a request's cost
 before the request reaches this server, and commits it once it has passed the
@@ -38,9 +32,8 @@ Run:
 Environment variables:
     SKINTOKENS_WORKERS        GPU worker processes per GPU (default 1); total
                               GPU workers = this times the number of visible GPUs
-    SKINTOKENS_BATCH_SLOTS    Requests (point clouds) each GPU worker decodes at
-                              once: 1, 2, 3 or 4 (default 4), 0 for no batching;
-                              needs fast decode on CUDA
+    SKINTOKENS_BATCH_SLOTS    Candidates per request (1-4, default 4).
+                              0 selects one candidate via transformers.
     SKINTOKENS_CPU_WORKERS    CPU worker processes for parsing and export
                               (default 0 = twice the GPU workers)
     SKINTOKENS_MODEL_CKPT     Path to the model checkpoint
@@ -208,6 +201,8 @@ def _request_filename(req: dict) -> str:
 def _request_params(req: dict) -> GenParams:
     """The request's generation parameters. A null one takes its default, like
     an omitted one; unknown fields are ignored."""
+    if req.get("batch_size") is not None:
+        raise InputError("batch_size is controlled by the server")
     try:
         return GenParams(**{k: v for k, v in req.items()
                             if k in GenParams.model_fields and v is not None})
@@ -243,20 +238,9 @@ def _gpu_workers() -> int:
     return config.WORKERS_PER_GPU * visible_gpu_count()
 
 
-def _gpu_slots() -> int:
-    """Requests the GPU workers run at once: their reported slots once the
-    pool is up, else what the configuration asks for."""
-    status = getattr(state.pool, "status", None)
-    if status is not None:
-        slots = status().get("slots")
-        if slots:
-            return slots
-    return _gpu_workers() * max(1, config.BATCH_SLOTS)
-
-
 def _admission_limit() -> int:
     gpu_workers = _gpu_workers()
-    return _gpu_slots() + config.cpu_workers(gpu_workers) + config.MAX_QUEUE
+    return gpu_workers + config.cpu_workers(gpu_workers) + config.MAX_QUEUE
 
 
 def _client_error_message(exc: BaseException, request_id: str) -> str:
@@ -471,6 +455,7 @@ async def _pools():
         # GPU worker reported (they load no model).
         cpu_pool = WorkerPool(CPU_WORKER_SPEC, cpu_total, cuda=False, label="cpu-worker",
                               options={"predict_transform": pool.info["predict_transform"],
+                                       "candidate_count": pool.info["candidate_count"],
                                        "cpu_threads": _cpu_threads()})
         await cpu_pool.start()
     except BaseException:
@@ -511,6 +496,11 @@ app.add_middleware(
 )
 
 
+def _output_formats():
+    info = getattr(state.cpu_pool, "info", {})
+    return info.get("output_formats", [*config.OUTPUT_FORMATS, "skeleton"])
+
+
 @app.get("/health")
 async def health():
     if not state.ready or state.pool is None or state.cpu_pool is None:
@@ -525,11 +515,12 @@ async def health():
         "admitted": state.admitted,
         "max_admitted": max_admitted,
         "workers": pool["workers"],
+        "candidate_count": config.candidate_count(config.BATCH_SLOTS),
         "cpu_workers": cpu_pool["workers"],
         "pool": pool,
         "cpu_pool": cpu_pool,
         "queue_depth": pool["queued"] + cpu_pool["queued"],
-        "output_formats": list(config.OUTPUT_FORMATS),
+        "output_formats": _output_formats(),
     }
 
 
@@ -880,6 +871,9 @@ async def ws_generate(ws: WebSocket):
         if params.output not in config.OUTPUT_FORMATS:
             await reject(_unsupported_output_message(params.output))
             return
+        if not params.skeleton_only and params.output not in _output_formats():
+            await reject("procedural skinning is unavailable; request skeleton_only=true")
+            return
 
         # Every admitted request holds its upload in this process until a
         # worker takes it, so their number is capped. Room is checked here,
@@ -1080,8 +1074,8 @@ def main():
                         help="GPU worker processes per GPU; SKINTOKENS_WORKERS")
     parser.add_argument("--batch-slots", type=int, default=config.BATCH_SLOTS,
                         choices=(0, 1, 2, 3, 4),
-                        help="requests each GPU worker decodes at once (0: no "
-                             "batching); SKINTOKENS_BATCH_SLOTS")
+                        help="candidates per request (0: one candidate via "
+                             "transformers); SKINTOKENS_BATCH_SLOTS")
     parser.add_argument("--cpu-workers", type=int, default=config.CPU_WORKERS,
                         help="CPU worker processes for parsing and export "
                              "(0 = twice the GPU workers); SKINTOKENS_CPU_WORKERS")

@@ -417,6 +417,7 @@ def test_ws_rejects_bad_frames_and_params():
     assert "JSON request header" in _run_ws(_FakeWs(b"binary first"))
     assert "binary message" in _run_ws(_FakeWs('{"filename": "a.glb"}', "text file"))
     assert "JSON object" in _run_ws(_FakeWs("[1, 2, 3]"))
+    assert "batch_size" in _run_ws(_FakeWs('{"batch_size": 4}'))
     # Parameters are validated before the upload is read.
     ws = _FakeWs('{"num_samples": 9999}', b"never read")
     assert "num_samples" in _run_ws(ws)
@@ -451,12 +452,13 @@ def test_ws_refuses_requests_beyond_the_queue_limit(monkeypatch):
     monkeypatch.setattr(serve.config, "MAX_QUEUE", 2)
     monkeypatch.setattr(serve.config, "BATCH_SLOTS", 4)
     monkeypatch.setattr(serve, "visible_gpu_count", lambda: 1)
-    # 1 GPU worker with 4 slots + 2 CPU workers + 2 queued.
-    serve.state.admitted = 8
+    # 1 GPU worker + 2 CPU workers + 2 queued, independent of candidate count.
+    assert serve._admission_limit() == 5
+    serve.state.admitted = 5
     ws = _FakeWs('{"filename": "a.glb"}', b"upload")
     assert "server busy" in _run_ws(ws)
     assert ws.incoming == [b"upload"]  # refused before receiving the upload
-    assert serve.state.admitted == 8
+    assert serve.state.admitted == 5
 
 
 def test_ws_slow_upload_holds_no_queue_slot(monkeypatch):

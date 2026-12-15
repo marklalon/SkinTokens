@@ -6,10 +6,8 @@ the GPU, the CPU stages of other requests run beside it:
 
 1. ``prepare`` (here, a CPU worker): parse the upload, transform it and sample
    the point clouds the model is conditioned on.
-2. ``infer`` (:mod:`src.server.pipeline`, a GPU worker): sample the rig and
-   interpolate its skin onto the mesh vertices.
-3. ``export`` (here, a CPU worker): transfer the rig onto the parsed file and
-   encode the rig payload or GLB.
+2. ``infer`` (:mod:`src.server.pipeline`): generate skeleton candidates.
+3. ``export`` (here): attach one skeleton to the retained CPU mesh and export.
 
 What a stage hands to the next crosses the gateway as pickled bytes (see
 :func:`pack`), which the gateway forwards without unpickling.
@@ -29,6 +27,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from src.errors import GenerationError
+from src.server import config
 from src.server.config import GenParams
 from src.server.worker import Cancellation, ServiceSpec
 
@@ -49,6 +49,7 @@ def unpack(data: bytes) -> Any:
 
 class _State:
     transform = None
+    candidate_count = config.candidate_count(config.BATCH_SLOTS)
 
 
 state = _State()
@@ -65,20 +66,39 @@ class Upload:
 
 @dataclasses.dataclass
 class InferInput:
-    """What the GPU stage needs from ``prepare``: the point clouds (numpy,
-    ``(num_samples, P, 3)``) and the mesh the predicted rig is attached to."""
+    """Only the sampled point clouds cross the GPU worker boundary."""
     vertices: Any
     normals: Any
     cls: str
-    mesh: Any  # an Asset with only vertices, faces, cls and path
+
+
+@dataclasses.dataclass
+class Candidate:
+    index: int
+    joints: Any = None
+    parents: Any = None
+    joint_names: Any = None
+    error: str | None = None
 
 
 @dataclasses.dataclass
 class Prediction:
-    """One sample's predicted rig: the asset (mesh + skeleton) and its skin,
-    already interpolated onto the mesh vertices (a ``SparseSkin``)."""
     asset: Any
-    skin: Any
+    skin: Any = None
+    index: int = 0
+
+
+def select_candidate(candidates: list[Candidate], mesh) -> Prediction:
+    """Until scoring is available, choose the first valid row by sample index."""
+    from src.rig_package.info.asset import Asset
+
+    valid = (row for row in candidates if row.error is None)
+    row = min(valid, key=lambda c: c.index, default=None)
+    if row is None:
+        raise GenerationError("no valid skeleton candidates")
+    return Prediction(Asset.from_data(
+        vertices=mesh.vertices, faces=mesh.faces, cls=mesh.cls, path=mesh.path,
+        joints=row.joints, parents=row.parents, joint_names=row.joint_names), index=row.index)
 
 
 def _load_input(source, limits):
@@ -92,10 +112,10 @@ def _load_input(source, limits):
 def prepare_inputs(source, params: GenParams, request_id: str,
                    cancellation: Cancellation, progress_callback=None):
     """Stage 1 (CPU): parse the input (an :class:`Upload`, or a file path) into
-    a single model batch holding ``params.num_samples`` point clouds, cloud
+    a single model batch holding the configured number of point clouds, cloud
     ``i`` sampled under ``derive_seed(params.seed, i)``.
 
-    Returns ``(InferInput, scene)``: the parsed scene stays with the CPU side,
+    Returns ``(InferInput, (scene, normalized mesh))``: the parsed scene stays with the CPU side,
     so export need not parse the file again.
     """
     from src.data.seeding import sample_point_clouds, seeded_rng
@@ -125,13 +145,13 @@ def prepare_inputs(source, params: GenParams, request_id: str,
 
     # One cloud per sample (the transform's own single cloud is not drawn).
     vertices, normals = sample_point_clouds(asset, transform.sampler,
-                                            params.seed, params.num_samples)
-    # The predicted asset copies only these fields (TokenRig.predict_step).
+                                            params.seed, state.candidate_count)
+    # Keep the normalized geometry on CPU for alignment with the input scene.
     mesh = Asset.from_data(vertices=asset.vertices, faces=asset.faces,
                            cls=asset.cls, path=asset.path)
     infer_input = InferInput(vertices=vertices.numpy(), normals=normals.numpy(),
-                             cls=asset.cls, mesh=mesh)
-    return infer_input, scene
+                             cls=asset.cls)
+    return infer_input, (scene, mesh)
 
 
 def finish_skin(asset, request_id: str, sample_idx: int, device: Optional[str] = None):
@@ -199,8 +219,8 @@ def export_samples(preds: list, params: GenParams, request_id: str,
     from a rig payload is the GLB this would have returned.
 
     Each of ``preds`` has an ``asset`` and, optionally, a ``skin`` (a
-    :class:`Prediction` from the GPU stage, whose skin is already on the mesh
-    vertices); without one, the skin is finished here on CPU threads
+    :class:`Prediction` with skin already on the mesh vertices). For offline
+    callers with sampled weights, the skin is finished here on CPU threads
     (:func:`finish_skin`).
 
     ``scene`` is the input already parsed by :func:`prepare_inputs`; without it
@@ -221,10 +241,11 @@ def export_samples(preds: list, params: GenParams, request_id: str,
         cancellation.raise_if_cancelled()
         _report_sample_progress(progress_callback, sample_count, sample_idx, "start")
 
+        candidate_index = getattr(pred, "index", sample_idx)
         asset = pred.asset
         assert asset is not None
         if params.skeleton_only:
-            with seeded_rng(derive_seed(params.seed, sample_idx)):
+            with seeded_rng(derive_seed(params.seed, candidate_index)):
                 outputs.append(skeleton_json(asset, scene))
             _report_sample_progress(progress_callback, sample_count, sample_idx, "exported")
             continue
@@ -232,7 +253,7 @@ def export_samples(preds: list, params: GenParams, request_id: str,
         if skin is None:
             skin = finish_skin(asset, request_id, sample_idx)
 
-        with seeded_rng(derive_seed(params.seed, sample_idx)):
+        with seeded_rng(derive_seed(params.seed, candidate_index)):
             rig = transfer_rig(
                 source_asset=asset,
                 scene=scene,
@@ -297,8 +318,9 @@ def load(options: Optional[dict] = None) -> dict:
     threads = options.get("cpu_threads")
     if threads:
         torch.set_num_threads(int(threads))
+    state.candidate_count = options.get("candidate_count", config.candidate_count(config.BATCH_SLOTS))
     state.transform = Transform.parse(**options["predict_transform"])
-    return {"stages": sorted(STAGES)}
+    return {"stages": sorted(STAGES), "output_formats": ["skeleton"]}
 
 
 def run_job(params: dict, payload: Any, cancellation: Cancellation, progress=None):
@@ -311,7 +333,7 @@ def run_job(params: dict, payload: Any, cancellation: Cancellation, progress=Non
     ``prepare``: *payload* is the upload; returns ``{"infer": bytes,
     "export": bytes}``, the packed hand-offs to the GPU and export stages.
     ``export``: *payload* is ``(export hand-off, packed predictions)``;
-    returns one rig payload or GLB per sample.
+    returns one exported result.
     """
     params = dict(params)
     stage = params.pop("stage")
@@ -327,14 +349,19 @@ def run_job(params: dict, payload: Any, cancellation: Cancellation, progress=Non
         # nothing: only its (validated) suffix, which tells GLB from glTF.
         source = Upload(payload, f"input{suffix}")
         del payload
-        infer_input, scene = STAGES["prepare"](source, gen, request_id, cancellation,
-                                               reporter.report)
-        return {"infer": pack(infer_input), "export": pack(scene)}
+        infer_input, context = STAGES["prepare"](source, gen, request_id, cancellation,
+                                                 reporter.report)
+        return {"infer": pack(infer_input), "export": pack(context)}
     if stage == "export":
-        scene_data, preds_data = payload
+        context, preds_data = payload
         del payload
-        outputs = STAGES["export"](unpack(preds_data), gen, request_id, cancellation,
-                                   reporter.report, scene=unpack(scene_data))
+        scene, mesh = unpack(context)
+        cancellation.raise_if_cancelled()
+        prediction = select_candidate(unpack(preds_data), mesh)
+        if not gen.skeleton_only:
+            raise GenerationError("procedural skinning is unavailable; request skeleton_only=true")
+        outputs = STAGES["export"]([prediction], gen, request_id, cancellation,
+                                   reporter.report, scene=scene)
         reporter.report(100, "complete")
         return outputs
     raise ValueError(f"unknown CPU stage {stage!r}")

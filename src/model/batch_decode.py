@@ -1,13 +1,8 @@
-"""Continuous-batching greedy decode for TokenRig's LLM.
+"""Greedy batched decode for TokenRig's LLM.
 
-``TokenRig.generate`` decodes one request's point clouds as one batch with
-``transformers.generate``: the batch runs until its longest row ends, and
-nothing can join it meanwhile. :class:`BatchDecoder` instead keeps a fixed
-number of row *slots* (up to 4) in one static KV cache. A row (one point
-cloud's prompt) is prefilled on its own and inserted into a free slot between
-two decode steps; a row that ends frees its slot for the next one, whatever the
-other rows are doing. Decode attention is memory bound at these batch sizes,
-so a step over 4 rows costs little more than a step over one.
+The server starts one request's candidates together with insert_batch, then
+lets the batch shrink until all rows end. The single-row insert API remains
+available for offline decoding.
 
 How a step works:
 
@@ -240,58 +235,61 @@ class BatchDecoder:
     def insert(self, key: Any, inputs_embeds: Tensor, start_tokens: Sequence[int], skeleton_only=False) -> None:
         """Prefill a row and put it in the next free slot. *inputs_embeds* is
         its ``(L, hidden)`` prompt, *start_tokens* the token part of it."""
+        self.insert_batch([key], inputs_embeds.unsqueeze(0), [start_tokens], skeleton_only)
+
+    @torch.inference_mode()
+    def insert_batch(self, keys: Sequence[Any], inputs_embeds: Tensor,
+                     start_tokens: Sequence[Sequence[int]], skeleton_only=False) -> None:
+        """Prefill equal-length prompts in a single forward pass."""
         from transformers import DynamicCache
 
-        if not self.free:
+        count, length, _ = inputs_embeds.shape
+        if count > self.free:
             raise RuntimeError("no free slot")
-        if any(row.key == key for row in self._rows):
-            raise ValueError(f"row key is already active: {key!r}")
-        length = inputs_embeds.shape[0]
+        if not count or count != len(keys) or count != len(start_tokens):
+            raise ValueError("inconsistent prompt batch")
+        if len(set(keys)) != count or any(row.key in keys for row in self._rows):
+            raise ValueError("row key is already active")
         if length < 1:
             raise ValueError("prompt must have a positive number of positions")
         if length > self.prompt_length:
             raise ValueError(f"prompt of {length} positions; the cache holds {self.prompt_length}")
-        slot = len(self._rows)
+        start = len(self._rows)
+        rows = slice(start, start + count)
+        states = [self._init_state(tokens) for tokens in start_tokens]
         cache = DynamicCache(config=self.transformer.config)
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-            out = self.transformer(inputs_embeds=inputs_embeds.unsqueeze(0), past_key_values=cache,
+            out = self.transformer(inputs_embeds=inputs_embeds, past_key_values=cache,
                                    use_cache=True, logits_to_keep=1)
-        for layer, (keys, values) in enumerate(zip(self._keys, self._values)):
-            keys[slot, :, :length].copy_(cache.layers[layer].keys[0])
-            values[slot, :, :length].copy_(cache.layers[layer].values[0])
+        for layer, (k, v) in enumerate(zip(self._keys, self._values)):
+            k[rows, :, :length].copy_(cache.layers[layer].keys)
+            v[rows, :, :length].copy_(cache.layers[layer].values)
         del cache
 
-        state, is_branch, bones, skin = self._init_state(start_tokens)
-        one = dict(dtype=torch.long, device=self.device)
-        row_state = torch.tensor([state], **one)
-        row_branch = torch.tensor([is_branch], dtype=torch.bool, device=self.device)
-        row_bones = torch.tensor([bones], **one)
-        row_skin = torch.tensor([skin], **one)
-        zero = torch.zeros(1, **one)
-        scores = out.logits[:, -1].float()
-        scores, row_state, row_branch, row_bones, row_skin, _, _ = grammar_module.grammar_step(
-            scores, row_state, row_state, row_branch, row_bones, row_skin, zero, zero,
+        state, branch, bones, skin = torch.tensor(states, dtype=torch.long, device=self.device).unbind(1)
+        zero = torch.zeros_like(state)
+        scores, state, branch, bones, skin, _, _ = grammar_module.grammar_step(
+            out.logits[:, -1].float(), state, state, branch.bool(), bones, skin, zero, zero,
             self._transitions, self._masks, advance=False, **self._grammar_kwargs)
         first = scores.argmax(-1)
 
-        self._tok[slot:slot + 1].copy_(first)
-        self._pos[slot] = length
-        self._state[slot:slot + 1].copy_(row_state)
-        self._is_branch[slot:slot + 1].copy_(row_branch)
-        self._bones[slot:slot + 1].copy_(row_bones)
-        self._skin_count[slot:slot + 1].copy_(row_skin)
-        self._switch_len[slot] = 0
-        self._position[slot] = 0
-        self._out[slot, 0:1].copy_(first)
-        self._generated[slot] = 1
+        self._tok[rows].copy_(first)
+        self._pos[rows] = length
+        self._state[rows].copy_(state)
+        self._is_branch[rows].copy_(branch)
+        self._bones[rows].copy_(bones)
+        self._skin_count[rows].copy_(skin)
+        self._switch_len[rows] = 0
+        self._position[rows] = 0
+        self._out[rows, 0].copy_(first)
+        self._generated[rows] = 1
         stop_id = self._grammar_kwargs["switch_id"] if skeleton_only else self.eos
-        self._stop_id[slot] = stop_id
-        self._done[slot:slot + 1].copy_((first == stop_id) | (self.max_new_tokens <= 1))
-        self._write_status(slot)
-        self._rows.append(_Row(key, slot, skeleton_only))
+        self._stop_id[rows] = stop_id
+        self._done[rows].copy_((first == stop_id) | (self.max_new_tokens <= 1))
+        self._write_status(rows)
+        self._rows.extend(_Row(key, start + i, skeleton_only) for i, key in enumerate(keys))
 
-    def _write_status(self, slot: int) -> None:
-        s = slice(slot, slot + 1)
+    def _write_status(self, s: slice) -> None:
         self._status[_DONE, s].copy_(self._done[s])
         self._status[_GENERATED, s].copy_(self._generated[s])
         self._status[_IN_SKIN, s].copy_(self._state[s] == grammar_module.SKIN)
@@ -426,7 +424,7 @@ class BatchDecoder:
             if gc_was_enabled:
                 gc.enable()
         torch.cuda.synchronize()
-        self._reset()
+        self.reset()
 
     def _capture_buckets(self, step, pool, graphs):
         for b in self.buckets:
@@ -442,7 +440,8 @@ class BatchDecoder:
                 step(b, cache)
             graphs[b] = graph
 
-    def _reset(self) -> None:
+    def reset(self) -> None:
+        """Discard the entire request, including pending asynchronous status."""
         self._rows.clear()
         self._snapshot = None
         for t in (self._tok, self._pos, self._generated, self._status):

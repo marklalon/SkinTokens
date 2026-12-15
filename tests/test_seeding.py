@@ -91,20 +91,14 @@ def test_gen_params_fields_and_defaults():
         GenParams(seed=-1)
 
 
-@pytest.mark.parametrize("configured, expected_max", [
-    (None, 1), ("", 1), ("invalid", 1), ("0", 1), ("3", 3), ("8", 8), ("9", 8),
-])
-def test_gen_params_enforce_configured_sample_limit(monkeypatch, configured, expected_max):
-    monkeypatch.delenv("SKINTOKENS_MAX_NUM_SAMPLES", raising=False)
-    if configured is not None:
-        monkeypatch.setenv("SKINTOKENS_MAX_NUM_SAMPLES", configured)
-    # The retired default must no longer affect requests or their limit.
-    monkeypatch.setenv("SKINTOKENS_DEFAULT_NUM_SAMPLES", "8")
+@pytest.mark.parametrize("configured", ["", "invalid", "0", "3", "8"])
+def test_legacy_limit_cannot_enable_multiple_results(monkeypatch, configured):
+    monkeypatch.setenv("SKINTOKENS_MAX_NUM_SAMPLES", configured)
+    monkeypatch.setenv("SKINTOKENS_BATCH_SLOTS", "3")
     config = runpy.run_path(str(Path(__file__).resolve().parents[1] / "src/server/config.py"))
     params = config["GenParams"]
-    assert config["MAX_NUM_SAMPLES"] == expected_max
-    assert params().num_samples == 1
-    assert params(num_samples=expected_max).num_samples == expected_max
-    for invalid in (0, expected_max + 1):
+    assert config["MAX_NUM_SAMPLES"] == params().num_samples == 1
+    assert config["BATCH_SLOTS"] == 3
+    for invalid in (0, 2):
         with pytest.raises(ValueError):
             params(num_samples=invalid)

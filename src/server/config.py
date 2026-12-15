@@ -52,9 +52,7 @@ STARTUP_HEARTBEAT_SEC = max(1.0, float(os.environ.get("SKINTOKENS_STARTUP_HEARTB
 SUPPORTED_EXT = {".glb", ".gltf"}
 
 # GPU worker processes per visible GPU, each with its own copy of the model;
-# the pool starts this many on every GPU (pinned round-robin). Each runs up to
-# BATCH_SLOTS requests at once, so one per GPU is best: two workers on one GPU
-# take turns on it, and split the requests that would otherwise share a batch.
+# each processes one request at a time.
 WORKERS_PER_GPU = env_int("SKINTOKENS_WORKERS", 1, 1, 32)
 # CPU worker processes (no model, no GPU) that parse uploads and export
 # results, beside the GPU workers' inference (0 = twice the GPU workers, so
@@ -64,22 +62,24 @@ CPU_WORKERS = env_int("SKINTOKENS_CPU_WORKERS", 0, 0, 256)
 # cores among all GPU and CPU workers).
 WORKER_CPU_THREADS = env_int("SKINTOKENS_WORKER_CPU_THREADS", 0, 0, 256)
 
-MAX_NUM_SAMPLES = env_int("SKINTOKENS_MAX_NUM_SAMPLES", 1, 1, 8)
+# Compatibility with clients that read /limits and submit num_samples=1.
+MAX_NUM_SAMPLES = 1
 
 
 def _batch_slots() -> int:
-    """SKINTOKENS_BATCH_SLOTS: rows each GPU worker decodes at once (1–4),
-    or 0 for no batching."""
+    """Candidate rows per request. Legacy 0 disables the custom decoder."""
     return env_int("SKINTOKENS_BATCH_SLOTS", 4, 0, 4)
 
 
-# Continuous batching (src/model/batch_decode.py): each GPU worker decodes up
-# to this many point clouds at once, requests joining and leaving between
-# decode steps, and accepts as many requests at a time. 1, 2, 3 or 4; larger
-# batches gain nothing more (decoding becomes compute bound). Needs fast
-# decode on CUDA; otherwise, or with 0, a worker runs one request at a time
-# (transformers' generate, as before continuous batching).
 BATCH_SLOTS = _batch_slots()
+
+
+def candidate_count(slots: int) -> int:
+    if not 0 <= slots <= 4:
+        raise ValueError("batch_slots must be in 0..4")
+    return slots or 1
+
+
 # Result formats a request may ask for (GenParams.output). "rig" sends only the
 # skeleton and skin, which the client adds to the file it uploaded
 # (src/rig_package/glb_io/rig_payload.py); the whole GLB is several times
@@ -127,7 +127,7 @@ EMPTY_CACHE_AFTER_INFERENCE = env_flag("SKINTOKENS_EMPTY_CACHE_AFTER_INFERENCE",
 FAST_DECODE = env_flag("SKINTOKENS_FAST_DECODE", True)
 # Pack Qwen3 projections for batches containing only skeleton requests.
 FUSE_SKELETON = env_flag("SKINTOKENS_FUSE_SKELETON", True)
-# Deterministic kernels, so the same (input, seed, num_samples) gives the same
+# Deterministic kernels, so the same (input, seed, batch width) gives the same
 # rig whichever worker serves it and across restarts; costs decode speed
 # (src.data.seeding.enable_deterministic_kernels). Off: reproducible only
 # within one worker process.
@@ -156,7 +156,7 @@ def worker_cpu_threads(workers: int) -> int:
 
 class GenParams(BaseModel):
     """What a request may choose. Decoding itself is fixed (greedy, one beam),
-    so the outputs are a function of the input, ``seed`` and ``num_samples``:
+    so the outputs are a function of the input, ``seed`` and the server batch width:
     sample ``i`` is decoded from a point cloud drawn under a seed derived from
     ``(seed, i)`` (see :mod:`src.data.seeding`).
 

@@ -16,8 +16,8 @@ that a ``cancel`` reaches the running job while it works.
 
 A worker runs one job at a time, unless its spec has a ``serve`` loop and its
 ``load`` reported ``slots`` (> 0) in its info: the gateway then sends it up to
-that many jobs at once, and ``serve`` runs them together (continuous batching,
-:mod:`src.server.pipeline`), taking jobs from a :class:`JobSource`.
+that many jobs at once, and ``serve`` runs them together, taking jobs from a
+:class:`JobSource`. SkinTokens uses the single-job loop.
 
 This module stays free of model imports: only the spec a worker runs decides
 what it loads, so tests can run workers with a fixture spec and no model.
