@@ -493,6 +493,47 @@ def test_cancellation_between_joint_groups(monkeypatch):
     assert len(groups) == 1
 
 
+def test_large_group_merge_preserves_ties_and_ignores_invalid_values():
+    n = 2048
+    rows = np.arange(n)[::-1]
+    skin = diffusion.SparseSkin(np.zeros((n, 4), np.int32), np.zeros((n, 4), np.float32))
+    values = np.tile([.5, .375, .25, .125, 0, 0, 0, 0, .125, 0, 0], (n, 1))
+    values[::2, 9] = .5
+    values[::3, 10] = np.nan
+    for start in (0, 8):
+        group = np.arange(start, min(start + 8, values.shape[1]))
+        diffusion._retain(skin, rows, group, values[:, group])
+    expected = np.argsort(-np.nan_to_num(values), axis=1, kind="stable")[:, :4]
+    np.testing.assert_array_equal(skin.ids[rows], expected)
+    np.testing.assert_array_equal(skin.weights[rows], np.take_along_axis(values, expected, axis=1))
+
+
+def test_proxy_relaxation_matches_dense_sources_with_gaps(monkeypatch):
+    asset = strip(40)
+    mesh = build_mesh(asset, None, check)
+    graph = diffusion.adjacency(mesh, check)
+    owners = np.arange(asset.N) % 11 * 2
+    heat = np.linspace(.1, 1, asset.N)
+    heat[::4] = 0
+    owners[::4] += 1  # inactive owners between the active joint IDs
+    budget = 60
+    monkeypatch.setattr(diffusion, "_FACTOR_BYTES", budget * diffusion._BYTES_PER_ENTRY)
+    skin, _, proxies, failed = diffusion.diffuse(mesh, owners, heat, check)
+    assert proxies == 1 and not failed
+    coarse, assign, labels = diffusion._proxy(mesh.vertices, graph, budget, check)
+    source = heat[:, None] * np.eye(owners.max() + 1)[owners]
+    rhs = assign.T @ source
+    matrix = np.diag(coarse.sum(1).A1 + rhs.sum(1)) - coarse.toarray()
+    weights = np.linalg.solve(matrix, rhs).astype(np.float32)[labels]
+    inverse = (1 / (graph.sum(1).A1 + heat)).astype(np.float32)
+    for _ in range(5):
+        update = (graph @ weights + source.astype(np.float32)) * inverse[:, None]
+        weights += .75 * (update - weights)
+    ids = np.argsort(-weights, axis=1, kind="stable")[:, :4]
+    np.testing.assert_array_equal(skin.ids, ids)
+    np.testing.assert_allclose(skin.weights, np.take_along_axis(weights, ids, axis=1), atol=1e-6)
+
+
 def test_diffusion_matches_dense_reference_with_unheated_vertices():
     asset = strip(6)
     mesh = build_mesh(asset, None, check)

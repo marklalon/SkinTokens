@@ -205,3 +205,19 @@ def test_distance_to_segment_interior_and_endpoints_with_zero_edge():
     joints = np.array([[-1, 0, 0], [-1, 0, 0], [1, 0, 0]])
     distances, _ = nearest_bones(points, joints, np.array([-1, 0, 1]))
     np.testing.assert_allclose(distances, [1, .5, .2])
+
+
+def test_nearest_bones_preserves_first_tie_across_point_blocks():
+    rng = np.random.default_rng(42)
+    points = rng.normal(size=(4097, 3))
+    joints = rng.normal(size=(19, 3))
+    joints[2] = joints[1]  # two identical edges from the root
+    parents = np.r_[-1, np.zeros(18, dtype=int)]
+    points[::500] = joints[1]
+    distances, ends = nearest_bones(points, joints, parents)
+    delta = joints[1:] - joints[0]
+    t = ((points - joints[0]) @ delta.T / (delta * delta).sum(1)).clip(0, 1)
+    closest = joints[0] + t[:, :, None] * delta
+    reference = np.linalg.norm(points[:, None] - closest, axis=2)
+    np.testing.assert_array_equal(ends, reference.argmin(1) + 1)
+    np.testing.assert_allclose(distances, reference.min(1), atol=1e-7)

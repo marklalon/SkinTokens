@@ -24,18 +24,24 @@ def _proxy(points, graph, budget, check):
     origin = points.min(0)
     extent = float(np.ptp(points, axis=0).max())
     cells = max(1, int(np.sqrt(budget / 7)))
-    edges = graph.tocoo()
+    # The diffusion graph is symmetric. Connectivity needs each edge only
+    # once, even when several voxel sizes must be tried.
+    edges = graph.tocoo(copy=False)
+    upper = edges.row < edges.col
+    left, right = edges.row[upper], edges.col[upper]
+    del edges, upper
     while True:
         check()
         cell = np.minimum(((points - origin) * (cells / extent)).astype(np.int32), cells - 1)
         key = (cell[:, 0] * cells + cell[:, 1]) * cells + cell[:, 2]
-        local = key[edges.row] == key[edges.col]
-        inside = csr_matrix((edges.data[local], (edges.row[local], edges.col[local])),
+        local = key[left] == key[right]
+        inside = csr_matrix((np.ones(local.sum(), bool), (left[local], right[local])),
                             shape=graph.shape)
         count, labels = connected_components(inside, directed=False)
+        del inside
         entries = count
         if count <= budget:
-            assign = csr_matrix((np.ones(len(points)), (np.arange(len(points)), labels)),
+            assign = csr_matrix((np.ones(len(points)), labels, np.arange(len(points) + 1, dtype=np.int32)),
                                 shape=(len(points), count))
             coarse = (assign.T @ graph @ assign).tocsr()
             coarse.setdiag(0)
@@ -51,6 +57,18 @@ def _proxy(points, graph, budget, check):
 
 def _retain(skin, rows, group, values):
     """Merge one group (joint IDs in ascending order) with previous winners."""
+    # Earlier groups win ties. On large meshes most distant joints cannot
+    # displace even the fourth weight, so avoid sorting those rows.
+    if len(rows) >= 1024:
+        cutoff = skin.weights[rows, 3]
+        improve = values[:, 0] > cutoff
+        for col in range(1, values.shape[1]):
+            improve |= values[:, col] > cutoff
+        if not improve.all():
+            take = np.flatnonzero(improve)
+            if not len(take):
+                return
+            rows, values = rows[take], values[take]
     values = np.where(np.isfinite(values), values, 0).clip(0, 1)
     weights = np.column_stack((skin.weights[rows], values))
     order = np.argsort(-weights, axis=1, kind="stable")[:, :4]
@@ -68,6 +86,7 @@ def _solve(points, graph, heat, owners, rows, skin, budget, check):
     sources = csr_matrix((heat[active], (active, owners[active])),
                          shape=(len(rows), int(joints[-1]) + 1))
     rhs = sources if assign is None else (assign.T @ sources).tocsr()
+    del sources
     diagonal = coarse.astype(float, copy=False).sum(1).A1 + rhs.sum(1).A1
     matrix = diags(diagonal, format="csc") - coarse.tocsc()
     check()
@@ -88,13 +107,20 @@ def _solve(points, graph, heat, owners, rows, skin, budget, check):
         if assign is not None:
             # Prolong and relax on the original triangles to soften cell edges.
             weights = weights.astype(np.float32)[labels]
-            source = sources[:, group].astype(np.float32).toarray()
+            # A vertex has at most one heat source. Scatter just this
+            # group's contributions instead of storing another N x 8 array.
+            heated = np.flatnonzero((owners >= group[0]) & (owners <= group[-1]) & (heat > 0))
+            columns = np.searchsorted(group, owners[heated])
+            source = heat[heated].astype(np.float32)
             for _ in range(5):
                 check()
                 update = graph @ weights
-                update += source
+                update[heated, columns] += source
                 update *= inverse[:, None]
-                weights += .75 * (update - weights)
+                update -= weights
+                update *= .75
+                weights += update
+                del update
         for i in range(0, len(rows), 65536):
             check()
             _retain(skin, rows[i:i + 65536], group, weights[i:i + 65536])

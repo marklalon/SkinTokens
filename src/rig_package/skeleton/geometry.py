@@ -21,19 +21,26 @@ def nearest_bones(points, joints, parents, check=None):
     start = parents[1:]
     length2 = norm(joints[1:] - joints[start]) ** 2
     distances, owners = [], []
-    block_size = max(1, 300_000 // len(start))
+    # Work on contiguous point vectors per bone, keeping the distance and
+    # projection buffers small enough to reuse between arithmetic passes.
+    block_size = max(1, 32_768 // len(start))
+    length2 = length2[:, None]
+    denom = np.maximum(length2, 1e-20)
     for i in range(0, len(points), block_size):
         if check is not None:
             check()
         block = points[i:i + block_size]
-        d2 = cdist(block, joints, "sqeuclidean")
-        a = d2[:, start]
-        dot = (a + length2 - d2[:, 1:]) * 0.5
-        t = np.clip(dot / np.maximum(length2, 1e-20), 0, 1)
-        segment = a + t * (t * length2 - 2 * dot)
-        segment[:, length2 == 0] = np.inf
-        best = segment.argmin(axis=1)
-        distances.append(np.sqrt(np.maximum(segment[np.arange(len(block)), best], 0)))
+        d2 = cdist(joints, block, "sqeuclidean")
+        segment = d2[start]
+        twice_dot = segment + length2
+        twice_dot -= d2[1:]
+        t = twice_dot * .5
+        t /= denom
+        np.clip(t, 0, 1, out=t)
+        segment += t * (t * length2 - twice_dot)
+        segment[length2[:, 0] == 0] = np.inf
+        best = segment.argmin(axis=0)
+        distances.append(np.sqrt(np.maximum(segment[best, np.arange(len(block))], 0)))
         owners.append(best + 1)
     return np.concatenate(distances), np.concatenate(owners)
 
