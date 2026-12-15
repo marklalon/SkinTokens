@@ -174,7 +174,7 @@ CPU 导出阶段在 `src/rig_package/skinning/` 中对修复后的骨架求解�
 
 请求不再提供 `num_samples` 或 `batch_size`。保留 `seed`、`output` 及已有骨架输出选项。建议保留响应的单元素 `payload_sizes` 和 `num_samples: 1` 以兼容现有帧解析器。该值只代表交付数量。
 
-建议在 WebSocket 的 `done` 消息增加可选 `quality` 字段，保持二进制 Rig Payload 格式不变。以下为示意值。
+WebSocket 的 `done` 消息携带可选 `quality` 字段。Rig Payload 通过可选 `static_ranges` 标记不绑定骨架的完整图元。以下为示意值。
 
 ```json
 {
@@ -210,10 +210,19 @@ CPU 导出阶段在 `src/rig_package/skinning/` 中对修复后的骨架求解�
 
 ### 7.2 MotionCrossOL
 
-- 删除 Rig 的 Samples 控件、参数、旧设置联动及 `MAX_NUM_SAMPLES` 校验，CLI 和前端统一提交单结果请求。保留 Seed、Ground 和手动修复功能。建议默认关闭客户端二次自动修复，避免覆盖服务端权重。
+- 删除 Rig 的 Samples 控件、参数、旧设置联动及 `MAX_NUM_SAMPLES` 校验，CLI 和前端统一提交单结果请求。保留 Seed 和 Ground。Web 和 CLI 直接使用后端权重。
 - 读取并透传 `quality`，在结果中保存提示。低置信度时显示具体原因，旧响应缺少字段时仍可正常使用。后续自动命名继续作用于唯一交付的骨架。
 - Relay 对 `/ws/generate` 固定使用 `operation=rig`、`batch=1`。沿用现有预留、成功交付后结算和失败释放机制。低置信度结果成功交付按一次计费，取消或未交付不扣费。
-- 建议过渡期兼容旧客户端提交的 `num_samples=1`，对多结果请求在预留费用前明确提示升级。先更新客户端与中继兼容逻辑，再移除服务端 `/limits` 中的旧字段，避免旧版客户端校验失败或多扣费。
+- 过渡期兼容旧客户端提交的 `num_samples=1`，对多结果请求在预留费用前明确提示升级。先更新客户端与中继兼容逻辑，再移除服务端 `/limits` 中的旧字段，避免旧版客户端校验失败或多扣费。
+
+### 7.3 本地联调与发布检查
+
+使用本地站点构建、独立测试账本、签名 Relay 和真实推理服务。发布前按以下路径检查。
+
+- Web 导入网格并指定物种。生成后只有一个预览，命名完成后可保存。刷新工作区检查 `params.quality` 和低置信度警告。继续生成动作时，Motion 的 Batch 仍按套餐上限生效。
+- 用红龙等大网格检查分块下载。仅在最后一块写入成功且总字节数匹配时结算一次。取消、非法 GLB、传输中断应释放预留。旧版多结果请求应在预留前被拒绝。
+- CLI 使用 `mcx rig` 的 `--json` 输出核对结果的 `seed`、`quality` 及步骤警告。用半人马检查静态道具，导出 GLB 中对应节点应无 `skin`，图元应无关节和权重属性。
+- 发布时先更新 MotionCross 子模块及 MotionCrossOL 引用并重新构建站点，再切换 RigBackend。过渡期保留 `/limits` 中的 `MAX_NUM_SAMPLES=1`。回滚到旧后端时，新客户端仍可读取缺少 `quality` 的单结果。
 
 ## 8. 实施范围
 
@@ -224,7 +233,7 @@ CPU 导出阶段在 `src/rig_package/skinning/` 中对修复后的骨架求解�
 | SkinTokens · `src/model/tokenrig.py`、`src/server/spec.py` | 骨架专用生成、预热以及 VAE 加载依赖清理 |
 | SkinTokens · `src/server/stages.py`、`src/rig_package/` | 几何分析、评分、局部修复、热扩散蒙皮、质量检查和导出 |
 | SkinTokens · `demo.py`、`skintokens_client.py`、`load_test.py`、`README.md` | 统一单结果行为、更新调用方式与接口文档 |
-| MotionCrossOL · `motioncross/src/` 下的 `params.ts`、`components/`、`backends/rigBackend.ts`、`ops/rig.ts`、`cli/commands/rigging.ts` | 移除样本参数，展示并保存质量提示，保留手动修复 |
+| MotionCrossOL · `motioncross/src/` 下的 `params.ts`、`components/`、`backends/rigBackend.ts`、`ops/rig.ts`、`cli/commands/rigging.ts` | 移除样本参数和本地权重修复，展示并保存质量提示 |
 | MotionCrossOL · `server/lib/relay/charging.ts` | 固定单份计费及旧协议兼容 |
 
 ## 9. 实施顺序与验收
