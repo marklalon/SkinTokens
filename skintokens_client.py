@@ -314,6 +314,10 @@ async def _run(args) -> None:
                         progress.finish()
                         if message.get("seed") is not None:
                             print(f"[client] seed {message['seed']} (pass --seed to reproduce)")
+                        quality = message.get("quality") or {}
+                        if quality.get("confidence") == "low":
+                            print("[client] Low confidence. Check the skeleton before use.",
+                                  ", ".join(quality.get("warnings", [])))
                         # The result frame with every sample follows the done message
                         continue
                     elif stage == "cancelled":

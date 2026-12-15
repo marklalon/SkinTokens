@@ -105,9 +105,9 @@ The upstream [Hugging Face Space](https://huggingface.co/spaces/VAST-AI/SkinToke
 
 ### WebSocket Server and Python Client
 
-> **Stage 1 of the [inference refactor](docs/inference-refactor.md)** supports
-> skeleton JSON only. Use `--skeleton-only`. The server picks the first valid
-> candidate in seed order until scoring is added. Rig and GLB requests are
+> **Stage 2 of the [inference refactor](docs/inference-refactor.md)** supports
+> skeleton JSON only. Use `--skeleton-only`. The server scores candidates against
+> the mesh and keeps local repairs that improve the result. Rig and GLB requests are
 > rejected before upload until procedural skinning is available. The rig
 > protocol below remains documented for existing deployments. Use `demo.py`
 > for offline model-generated skin weights.
@@ -150,6 +150,12 @@ keep their configured decode settings.
 Pass `skeleton_only=True` to `model.predict_step(batch, make_asset=True, skeleton_only=True)` or use `--skeleton-only` with either Python CLI. The predicted asset has no skin. Each JSON file contains parallel arrays of `joint_names`, `parents` (zero-based indices, -1 for roots), and `joints` (world-space XYZ positions in glTF units, `up_axis` is Y). The local demo grounds the skeleton by default. Use `--no-auto-ground` to match the server, which preserves input placement for skeletons.
 
 For WebSocket requests send `"skeleton_only": true` and omit `output`. The done message reports `"format": "skeleton"` and each sample in the binary frame is UTF-8 JSON.
+
+The optional `done.quality` object contains the final `score` (0–100), `confidence`
+(`high`, `medium`, or `low`), `warnings`, `repaired`, and a list of accepted
+`repairs`. The Python client prints a warning for low confidence and still saves
+the skeleton. Scores are provisional. CPU scoring uses `embreex` from
+`requirements.txt` for mesh ray queries.
 
 Inputs may be `.glb` or `.gltf`. Local CLI input can reference adjacent resources; server uploads and the Python client require embedded geometry buffers, since only one file is sent. Embed images as well for a self-contained result. Existing skins are ignored during generation. Only triangle geometry is processed (triangle strips/fans are triangulated); points and lines are ignored during inference, and files without triangles are rejected. Geometry I/O is native Python/NumPy/SciPy (`src/rig_package/glb_io`) — Blender (`bpy`) is not required, and FBX is not supported (convert FBX to GLB first). Draco/meshopt-compressed GLBs and the `EXT_mesh_gpu_instancing` extension are not supported; expand instances before importing.
 

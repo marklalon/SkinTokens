@@ -115,7 +115,7 @@ def _run_cpu_stage(params, payload, cancellation, progress):
         return {"infer": json.dumps([span]).encode(), "export": payload}
     context, spans = payload
     spans = json.loads(spans) + [_stage_span("export", params, cancellation)]
-    return [context + b"|" + json.dumps(spans).encode()]
+    return [(context + b"|" + json.dumps(spans).encode(), {})]
 
 
 def _run_gpu_stage(params, payload, cancellation, progress):

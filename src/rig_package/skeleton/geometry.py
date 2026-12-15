@@ -1,0 +1,162 @@
+"""Request-local surface and volume evidence, shared across skeletons and edits."""
+
+import numpy as np
+from embreex.mesh_construction import TriangleMesh
+from embreex.rtcore_scene import EmbreeScene
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial.distance import cdist
+
+
+def norm(v):
+    return np.linalg.norm(v, axis=-1)
+
+
+def unit(v):
+    return v / np.maximum(norm(v)[..., None], 1e-12)
+
+
+def nearest_bones(points, joints, parents):
+    """Exact point-to-segment distances. Bound scratch space for long decodes."""
+    start = parents[1:]
+    length2 = norm(joints[1:] - joints[start]) ** 2
+    distances, owners = [], []
+    block_size = max(1, 300_000 // len(start))
+    for i in range(0, len(points), block_size):
+        block = points[i:i + block_size]
+        d2 = cdist(block, joints, "sqeuclidean")
+        a = d2[:, start]
+        dot = (a + length2 - d2[:, 1:]) * 0.5
+        t = np.clip(dot / np.maximum(length2, 1e-20), 0, 1)
+        segment = a + t * (t * length2 - 2 * dot)
+        best = segment.argmin(axis=1)
+        distances.append(np.sqrt(np.maximum(segment[np.arange(len(block)), best], 0)))
+        owners.append(best + 1)
+    return np.concatenate(distances), np.concatenate(owners)
+
+
+def _sample(vertices, faces, count=4096):
+    """Stratified by area, independent of global RNG and candidate order."""
+    area = np.empty(len(faces))
+    for i in range(0, len(faces), 65536):
+        a, b, c = vertices[faces[i:i + 65536]].transpose(1, 0, 2)
+        area[i:i + len(a)] = norm(np.cross(b - a, c - a))
+    cdf = area.cumsum()
+    if not len(cdf) or cdf[-1] <= 0:
+        return None
+    ids = cdf.searchsorted((np.arange(count) + 0.5) * cdf[-1] / count)
+    a, b, c = vertices[faces[ids]].transpose(1, 0, 2)
+    u, v = np.random.default_rng(0).random((2, count, 1))
+    points = a + np.sqrt(u) * ((1 - v) * (b - a) + v * (c - a))
+    normals = unit(np.cross(b - a, c - a))
+
+    # Give small disconnected parts a modest boost. UV seams can also split
+    # components, so never let a single small island dominate the ranking.
+    graph = csr_matrix((np.ones(len(faces) * 2, bool),
+                        (faces[:, :2].ravel(), faces[:, 1:].ravel())),
+                       shape=(len(vertices), len(vertices)))
+    _, labels = connected_components(graph, directed=False)
+    parts = labels[faces[ids, 0]]
+    fractions = np.bincount(parts)[parts] / count
+    return points, normals, np.clip((0.1 / fractions) ** 0.5, 1, 2)
+
+
+class Surface:
+    def __init__(self, mesh):
+        vertices = np.ascontiguousarray(mesh.vertices, np.float32)
+        faces = np.ascontiguousarray(mesh.faces, np.int32)
+        extent = np.ptp(vertices, axis=0)
+        self.scale = float(extent.max()) or 1.0
+        self.center = (vertices.min(0) + vertices.max(0)) / 2
+        self.axis = None
+        self.volume_confidence = 0.
+        self.scene = None
+        sample = _sample(vertices, faces)
+        if sample is None:
+            self.points = vertices[:4096]
+            self.radius = np.full(len(self.points), self.scale * 0.04)
+            self.weights = np.ones(len(self.points))
+            return
+
+        self.points, normals, weights = sample
+        self.scene = EmbreeScene()
+        self.triangles = TriangleMesh(self.scene, vertices, faces)
+        # Cast from just inside the surface. A trustworthy opposite wall
+        # faces away from us and has no nearby layer on the exterior side.
+        eps = self.scale * 1e-5
+        dist, facing = self.cast(self.points - eps * normals, -normals)
+        exterior, _ = self.cast(self.points + eps * normals, normals)
+        reliable = ((dist > self.scale * .006) & (dist < self.scale)
+                    & (facing > .25) & (exterior > dist))
+        self.volume_confidence = float(reliable.mean())
+        # The obliqueness correction limits overestimates on grazing rays.
+        radius = dist[reliable] * np.sqrt(facing[reliable]) / 2
+        default = np.median(radius) if self.volume_confidence >= .15 else self.scale * .04
+        self.radius = np.full(len(dist), default)
+        self.radius[reliable] = radius
+        self.radius = self.radius.clip(.012 * self.scale, .25 * self.scale)
+        self.weights = weights / np.sqrt(self.radius)
+        self._find_symmetry(extent, normals)
+        self._inside = {}
+
+    def cast(self, points, directions):
+        hits = self.scene.run(np.ascontiguousarray(points, np.float32),
+                              np.ascontiguousarray(directions, np.float32), output=1)
+        hits["Ng"][hits["primID"] < 0] = 0
+        facing = (unit(hits["Ng"]) * directions).sum(axis=1)
+        return hits["tfar"], facing
+
+    def _find_symmetry(self, extent, normals):
+        # Check the reflected surface itself, before looking at any bones.
+        best = .9
+        eps = self.scale * .008
+        for axis in range(3):
+            if extent[axis] < .08 * self.scale:
+                continue
+            p, n = self.points[::4].copy(), normals[::4].copy()
+            p[:, axis] = 2 * self.center[axis] - p[:, axis]
+            n[:, axis] *= -1
+            distance, facing = self.cast(p + eps * n, -n)
+            match = ((distance < 2 * eps) & (facing < -.75)).mean()
+            if match > best:
+                self.axis, best = axis, match
+
+    def occupied(self, points):
+        """Sparse voxel occupancy from first-exit votes along six directions."""
+        cell = self.scale / 256
+        keys = [tuple(k) for k in np.rint(points / cell).astype(int)]
+        missing = list(dict.fromkeys(k for k in keys if k not in self._inside))
+        if missing:
+            origins = np.repeat(np.array(missing) * cell, 6, axis=0)
+            axes = np.tile(np.vstack([np.eye(3), -np.eye(3)]), (len(missing), 1))
+            _, sign = self.cast(origins, axes)
+            votes = (sign.reshape(-1, 6) > 0).sum(axis=1)
+            self._inside.update(zip(missing, votes >= 4))
+        return np.array([self._inside[k] for k in keys])
+
+    def sections(self, points, along):
+        """Opposing rays across the bone give an offset to the section center."""
+        normal = np.eye(3)[np.abs(along).argmin(axis=1)]
+        x = unit(np.cross(normal, along))
+        y = np.cross(along, x)
+        axes = np.stack([x, y, -x, -y], axis=1)
+        distances, facing = self.cast(points.repeat(4, axis=0), axes.reshape(-1, 3))
+        d = distances.reshape(-1, 4)
+        valid = ((facing.reshape(-1, 4) > .1).all(1) & (d.max(1) < self.scale * .4)
+                 & self.occupied(points))
+        d = np.where(valid[:, None], d, 0.)
+        width = d[:, :2] + d[:, 2:]
+        offset = ((d[:, :2] - d[:, 2:])[:, :, None] * axes[:, :2]).sum(1) / 2
+        return offset, width.min(1) / 2, valid
+
+    def volume(self, edges):
+        if self.volume_confidence < .15:
+            return None
+        starts = edges[:, 0]
+        vectors = edges[:, 1] - starts
+        points = (starts[:, None] + vectors[:, None] * np.array([.2, .5, .8])[:, None])
+        points = points.reshape(-1, 3)
+        offset, radius, valid = self.sections(points, unit(vectors).repeat(3, axis=0))
+        penalty = np.minimum(1, norm(offset) / np.maximum(radius, self.scale * .01))
+        fit = np.where(valid, 1 - penalty * .5, self.occupied(points) * .75)
+        return float(np.average(fit, weights=norm(vectors).repeat(3)))

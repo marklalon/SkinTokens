@@ -117,4 +117,4 @@ class StubPool:
             return {"infer": b"points", "export": b"scene"}
         if stage == "infer":
             return b"predictions"
-        return [self.make_payload(index) for index in range(self.samples or params["num_samples"])]
+        return [(self.make_payload(index), {}) for index in range(self.samples or params["num_samples"])]

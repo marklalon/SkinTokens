@@ -267,7 +267,7 @@ class _FakePool:
             assert upload == b"points"
             return b"predictions"
         assert upload == (b"scene", b"predictions")
-        return [b"payload:" + params["output"].encode()]
+        return [(b"payload:" + params["output"].encode(), {"quality": {"score": 87}})]
 
 
 @pytest.mark.parametrize("formats, header, output", [
@@ -284,6 +284,7 @@ def test_supported_output_reaches_the_worker_and_the_done_message(monkeypatch, f
     assert pool.params["output"] == output
     done = next(m for m in ws.sent if isinstance(m, dict) and m.get("stage") == "done")
     assert done["format"] == output and done["payload_size"] == len(ws.sent[-1])
+    assert done["quality"] == {"score": 87}
     assert ws.sent[-1] == b"payload:" + output.encode()
 
 

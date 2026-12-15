@@ -15,6 +15,7 @@ from typing import Optional
 import numpy as np
 from numpy import ndarray
 
+from src.errors import GenerationError
 from ..glb_io import (Y_UP_TO_Z_UP, Z_UP_TO_Y_UP, Document, InputLimits, Scene, SkinnedRig, SparseSkin,
                       load_scene, prepare_skinned_rig, write_skinned_glb)
 from ..glb_io.scene import asset_mesh_glb_bytes
@@ -345,6 +346,8 @@ def skeleton_json(asset: Asset, scene: Scene, auto_ground: bool = False) -> byte
     vertices, joints, _ = _aligned_joints(asset, scene)
     if auto_ground:
         joints[:, 2] -= vertices[:, 2].min()
+    if not np.isfinite(joints).all():
+        raise GenerationError("non-finite aligned skeleton")
     return json.dumps({
         "joint_names": [str(name) for name in asset.joint_names],
         "parents": asset.parents.tolist(),

@@ -7,7 +7,7 @@ the GPU, the CPU stages of other requests run beside it:
 1. ``prepare`` (here, a CPU worker): parse the upload, transform it and sample
    the point clouds the model is conditioned on.
 2. ``infer`` (:mod:`src.server.pipeline`): generate skeleton candidates.
-3. ``export`` (here): attach one skeleton to the retained CPU mesh and export.
+3. ``export`` (here): score, repair and export one skeleton on the CPU mesh.
 
 What a stage hands to the next crosses the gateway as pickled bytes (see
 :func:`pack`), which the gateway forwards without unpickling.
@@ -86,19 +86,27 @@ class Prediction:
     asset: Any
     skin: Any = None
     index: int = 0
+    quality: dict | None = None
+
+
+def _predictions(candidates, mesh, cancellation, request_id):
+    """Only repair the winner, unless export needs a same-batch fallback."""
+    from src.rig_package.skeleton.scoring import rank
+    from src.rig_package.skeleton.repair import repair
+
+    check = cancellation.raise_if_cancelled
+    surface, ranked, excluded = rank(mesh, candidates, check)
+    logger.debug("[%s] skeleton ranking=%s excluded=%s", request_id,
+                 [(r.index, r.score, r.parts) for r in ranked], excluded)
+    for original in ranked:
+        result, repairs = repair(surface, original, ranked, check)
+        quality = result.quality(repairs)
+        logger.info("[%s] candidate=%d quality=%s", request_id, result.index, quality)
+        yield Prediction(result.asset, index=result.index, quality=quality)
 
 
 def select_candidate(candidates: list[Candidate], mesh) -> Prediction:
-    """Until scoring is available, choose the first valid row by sample index."""
-    from src.rig_package.info.asset import Asset
-
-    valid = (row for row in candidates if row.error is None)
-    row = min(valid, key=lambda c: c.index, default=None)
-    if row is None:
-        raise GenerationError("no valid skeleton candidates")
-    return Prediction(Asset.from_data(
-        vertices=mesh.vertices, faces=mesh.faces, cls=mesh.cls, path=mesh.path,
-        joints=row.joints, parents=row.parents, joint_names=row.joint_names), index=row.index)
+    return next(_predictions(candidates, mesh, Cancellation(), "-"))
 
 
 def _load_input(source, limits):
@@ -333,7 +341,7 @@ def run_job(params: dict, payload: Any, cancellation: Cancellation, progress=Non
     ``prepare``: *payload* is the upload; returns ``{"infer": bytes,
     "export": bytes}``, the packed hand-offs to the GPU and export stages.
     ``export``: *payload* is ``(export hand-off, packed predictions)``;
-    returns one exported result.
+    returns one (payload, metadata) pair in a list.
     """
     params = dict(params)
     stage = params.pop("stage")
@@ -357,13 +365,20 @@ def run_job(params: dict, payload: Any, cancellation: Cancellation, progress=Non
         del payload
         scene, mesh = unpack(context)
         cancellation.raise_if_cancelled()
-        prediction = select_candidate(unpack(preds_data), mesh)
         if not gen.skeleton_only:
             raise GenerationError("procedural skinning is unavailable; request skeleton_only=true")
-        outputs = STAGES["export"]([prediction], gen, request_id, cancellation,
-                                   reporter.report, scene=scene)
-        reporter.report(100, "complete")
-        return outputs
+        reporter.report(85, "scoring skeletons")
+        for prediction in _predictions(unpack(preds_data), mesh, cancellation, request_id):
+            try:
+                output, = STAGES["export"]([prediction], gen, request_id, cancellation,
+                                           reporter.report, scene=scene)
+            except GenerationError as exc:
+                logger.warning("[%s] candidate=%d export failed: %s",
+                               request_id, prediction.index, exc)
+                continue
+            reporter.report(100, "complete")
+            return [(output, {"quality": prediction.quality})]
+        raise GenerationError("no exportable skeleton candidates")
     raise ValueError(f"unknown CPU stage {stage!r}")
 
 

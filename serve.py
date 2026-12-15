@@ -292,8 +292,8 @@ async def _generate(
     The stages hand their data on as packed bytes the gateway only forwards.
 
     Returns:
-        List of (payload_bytes, meta_dict) tuples, one per sample (meta is
-        empty): rig payloads or GLBs, as ``params.output`` asks.
+        List of (payload_bytes, meta_dict) tuples, with the selected skeleton's
+        quality information in the metadata.
     """
     cancellation = cancellation or CancellationToken()
     suffix = _validate_upload(file_data, filename)
@@ -344,7 +344,7 @@ async def _generate(
         raise GenerationCancelled(cancellation.reason) from None
     finally:
         state.active_jobs -= 1
-    return [(output, {}) for output in outputs]
+    return outputs
 
 
 async def _watch_ws_cancellation(ws: WebSocket, cancellation: CancellationToken,
@@ -776,9 +776,9 @@ async def ws_generate(ws: WebSocket):
       client -> <binary: file data>
       client -> {"type": "cancel"}
       server -> {"stage": "queued"|"processing"|"done"|"cancelled"|"error", ...}
-      server -> {"stage": "done", "format": "rig"|"glb", "num_samples": n,
-                 "payload_sizes": [N, ...], "payload_size": sum, "seed": ...}
-      server -> <binary: the n rig payloads or GLBs joined in sample order>
+      server -> {"stage": "done", "format": "skeleton"|"rig"|"glb", "num_samples": 1,
+                 "payload_sizes": [N], "payload_size": N, "seed": ..., "quality": {...}}
+      server -> <binary: skeleton JSON, rig payload or GLB>
 
     With accept_result_chunks=true a large rig result is sent as
     payload_chunks consecutive binary messages after the same done header.
@@ -1009,6 +1009,8 @@ async def ws_generate(ws: WebSocket):
             "payload_size": len(frame),
             "payload_sizes": [len(payload) for payload in payloads],
         }
+        if len(results) == 1 and "quality" in results[0][1]:
+            done_message["quality"] = results[0][1]["quality"]
         chunk = RIG_RESULT_CHUNK_BYTES
         if params.output == "rig" and req.get("accept_result_chunks") is True and len(frame) > chunk:
             done_message["payload_chunks"] = (len(frame) + chunk - 1) // chunk

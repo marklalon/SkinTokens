@@ -30,6 +30,7 @@ import torch
 from src.server import config
 from src.server.config import GenParams
 from src.errors import GenerationError
+from src.rig_package.skeleton import validate
 from src.server.stages import Candidate, InferInput, ProgressReporter, pack, unpack
 from src.server.worker import Cancellation, GenerationCancelled, ServiceSpec
 
@@ -350,13 +351,7 @@ def _candidate(index, ids):
             raise GenerationError("undecodable skeleton")
         joints = np.asarray(result.joints)
         parents = np.asarray(result.parents)
-        n = len(parents)
-        if (n < 2 or joints.shape != (n, 3) or not np.isfinite(joints).all()
-                or not np.any(joints != joints[0]) or len(result.joint_names) != n):
-            raise GenerationError("invalid skeleton joints")
-        if (parents.shape != (n,) or parents.dtype.kind not in "iu" or parents[0] != -1
-                or (parents[1:] < 0).any() or (parents[1:] >= np.arange(1, n)).any()):
-            raise GenerationError("invalid skeleton hierarchy")
+        validate(joints, parents, result.joint_names)
         return Candidate(index, joints, parents, result.joint_names)
     except (GenerationError, ValueError, TypeError, LookupError, AssertionError) as exc:
         return Candidate(index, error=str(exc) or type(exc).__name__)

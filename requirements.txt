@@ -5,6 +5,7 @@ omegaconf
 scipy
 lightning
 trimesh
+embreex>=4.4.0,<5
 huggingface_hub
 numpy>=1.26.0
 fastapi
