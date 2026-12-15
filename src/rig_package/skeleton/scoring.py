@@ -2,6 +2,8 @@
 from dataclasses import dataclass, field
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
 from src.errors import GenerationError
@@ -44,6 +46,60 @@ def _chain_fit(parents, lengths, directions, degrees, eps):
     jump = np.clip(np.abs(np.log2(ratio)) - 1, 0, 1)
     turn = np.clip(1 - (directions[idx] * directions[prev]).sum(1), 0, 1)
     return float(1 - np.mean(.45 * jump + .55 * turn))
+
+
+def _wing_fit(points, tree):
+    """Reward separated, mirrored terminals supported by the lateral sheets."""
+    near_sheet = tree.query(points)[0] < .045
+    sides = []
+    for sign in (-1, 1):
+        tips = points[near_sheet & (sign * points[:, 0] > .175)]
+        distinct = []
+        for tip in tips[np.argsort(-abs(tips[:, 0]))]:
+            if not distinct or norm(tip - distinct).min() > .0375:
+                distinct.append(tip)
+        if not distinct:
+            return 0.
+        sides.append(np.array(distinct))
+    left, right = sides
+    distances = cdist(left * [-1, 1, 1], right)
+    rows, cols = linear_sum_assignment(np.minimum(distances, .04))
+    matched = int(np.sum(distances[rows, cols] < .04))
+    # Use intersection over union so a complete pair of fans beats a fan
+    # with extra branches on one side. Cap the reward for adding more pairs.
+    balance = matched / (len(left) + len(right) - matched)
+    return min(matched / 3, 1.) * balance
+
+
+def score_appendages(surface, results):
+    """Include local evidence only after all candidates have been repaired."""
+    features = surface.appendages
+    if not features.wing_fraction and features.tips is None:
+        return
+    tree = cKDTree((surface.points - surface.center) / surface.scale)
+    for result in results:
+        asset = result.asset
+        leaf = np.bincount(asset.parents[1:], minlength=asset.J) == 0
+        ends = asset.joints[leaf]
+        total, weight = result.score, 100
+        if features.wing_fraction:
+            fit = _wing_fit((ends - surface.center) / surface.scale, tree)
+            result.parts["wings"] = fit
+            total += 18 * fit
+            weight += 18
+            if fit == 0:
+                result.warnings.append("incomplete_wing_coverage")
+        if features.tips is not None:
+            # One nearby leaf cannot account for multiple adjacent feet.
+            dist = cdist(features.tips, ends) / surface.scale
+            rows, cols = linear_sum_assignment(np.minimum(dist, .04))
+            fit = float(np.sum(dist[rows, cols] < .04) / len(features.tips))
+            result.parts["legs"] = fit
+            total += 15 * fit
+            weight += 15
+            if fit < 1:
+                result.warnings.append("incomplete_leg_coverage")
+        result.score = 100 * total / weight
 
 
 @dataclass

@@ -83,11 +83,28 @@ class SamplerMix(Sampler, ConfigSpec):
     def sample(
         self,
         asset: Asset,
+        *,
+        regions=(),
     ) -> SamplerResult:
         if asset.vertices is None:
             raise ValueError("do not have vertices")
         if asset.faces is None:
             raise ValueError("do not have faces")
+        if regions and not asset.vertex_groups:
+            local = [(mask, int(self.num_samples * share)) for mask, share in regions]
+            remaining = self.num_samples - sum(count for _, count in local)
+            points, normals = [], []
+            for mask, count in [(None, remaining), *local]:
+                if count:
+                    v, n, _ = sample_vertex_groups(
+                        asset.vertices, asset.faces, count, vertex_normals=asset.vertex_normals,
+                        face_normals=asset.face_normals, face_mask=mask, normals_on_demand=True)
+                    points.append(v)
+                    normals.append(n)
+            # The encoder draws its query pool from fixed indices. Mix regions
+            # before that draw and preserve point/normal correspondence.
+            order = np.random.permutation(self.num_samples)
+            return SamplerResult(np.concatenate(points)[order], np.concatenate(normals)[order], {})
         vertex_groups = []
         mapping = {}
         tot = 0

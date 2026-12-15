@@ -86,6 +86,8 @@ from src.tokenizer.parse import get_tokenizer
 from src.server.spec import get_model
 from src.paths import EXPERIMENTS_DIR
 from src.rig_package.parser.glb import load_scene, skeleton_json, transfer_rigging
+from src.rig_package.skeleton.geometry import Surface
+from src.rig_package.skeleton.repair import split_mirrored_links
 from src.model import decode_attention
 from src.model.grammar import enable_cuda_deferred_stop
 from src.server import config as server_config
@@ -287,12 +289,16 @@ def run_rig(
         inference_elapsed = time.perf_counter() - inference_started_at
         print(f"[PROFILE] Inference for {filepaths[i].name}: {inference_elapsed:.3f}s")
 
+        surface = Surface(asset)
         for sample_idx, pred in enumerate(preds):
             asset = pred.asset
             assert asset is not None
             collapsed_joints = asset.collapse_near_parent_joints()
             if collapsed_joints:
                 print(f"[postprocess] Collapsed near-parent joints: {', '.join(collapsed_joints)}")
+            repairs = split_mirrored_links(asset, surface)
+            if repairs:
+                print(f"[postprocess] {', '.join(repairs)}")
 
             out_path = sample_output_path(output_paths[i], sample_idx, len(preds))
             out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -106,8 +106,9 @@ The upstream [Hugging Face Space](https://huggingface.co/spaces/VAST-AI/SkinToke
 ### WebSocket Server and Python Client
 
 > **Stage 3 of the [inference refactor](docs/inference-refactor.md)** returns one
-> rig by default. The GPU generates skeleton candidates. A CPU worker scores
-> and repairs the winner, computes bone heat weights and checks deformation.
+> rig by default. The GPU generates skeleton candidates. A CPU worker repairs
+> and ranks all valid candidates, computes bone heat weights for the selected
+> skeleton and checks deformation.
 > Use `--skeleton-only` to skip skinning and receive JSON. The offline
 > `demo.py` still supports model-generated skin weights.
 
@@ -282,6 +283,9 @@ the `shm_size` field in `docker-compose.yml` (currently `1gb`); there is no
 Decoding is fixed to greedy single-beam search: there are no top-k, top-p,
 temperature, repetition-penalty or beam settings. The only randomness is where
 points are sampled on the input mesh, and that is controlled by the seed.
+The sampler keeps the checkpoint's point budget. It reserves local samples
+for sparse paired wing surfaces and groups of thin legs when the mesh provides
+enough evidence. This can change the result of a seed from an older build.
 `demo.py` takes the sampling parameters below; `skintokens_client.py` and the
 WebSocket API take those and `output`, the result format:
 

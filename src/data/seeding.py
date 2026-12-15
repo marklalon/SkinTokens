@@ -82,10 +82,18 @@ def sample_point_clouds(asset, sampler, seed: int, num_samples: int) -> Tuple[Te
 
     Returns ``(vertices, normals)``, each ``(num_samples, P, 3)`` float32.
     """
+    from .sampler import SamplerMix
+    from ..rig_package.appendages import sampling_regions
+
+    # Analyze the mesh once per request. Leave training groups and custom
+    # samplers on their own sampling paths.
+    options = {}
+    if isinstance(sampler, SamplerMix) and not asset.vertex_groups:
+        options["regions"] = sampling_regions(asset.vertices, asset.faces)
     vertices, normals = [], []
     for i in range(num_samples):
         with seeded_rng(derive_seed(seed, i)):
-            res = sampler.sample(asset=asset)
+            res = sampler.sample(asset=asset, **options)
         if res.sampled_vertices is None or res.sampled_normals is None:
             raise ValueError("the sampler produced no points or normals")
         vertices.append(torch.from_numpy(np.ascontiguousarray(res.sampled_vertices)).float())

@@ -189,6 +189,52 @@ def test_same_batch_fallback_and_error_isolation(monkeypatch, trunk):
         stages.run_job(params, payload, Cancellation())
 
 
+def test_repair_all_before_selection_keeps_repaired_fallback(trunk):
+    short = candidate(0, [[-.7, 0, 0], [0, 0, 0], [.7, 0, 0]], [-1, 0, 1])
+    full = candidate(1, [[-.9, 0, 0], [0, 0, 0]] + [[.9, 0, 0]] * 8, [-1, 0] + [1] * 8)
+    assert ranking(trunk, short, full)[1][0].index == 0
+    for rows in ([short, full], [full, short]):
+        predictions = list(stages._predictions(rows, trunk, Cancellation(), "-"))
+        winner, fallback = [pred for pred, _ in predictions]
+        assert winner.index == 1 and winner.asset.J == 3
+        assert "merge" in winner.quality["repairs"]
+        assert fallback.index == 0
+        assert winner.quality["score"] > fallback.quality["score"]
+    assert len(full.joints) == 10
+
+
+def test_mirrored_chain_becomes_siblings_and_keeps_descendants(trunk):
+    # Coordinates relative to a central head, with arbitrary model-generated names.
+    row = candidate(0, [[.004, .08, 0], [.004, 0, 0], [.043, -.023, .047],
+                        [-.035, -.023, .047], [-.06, -.04, .08]], [-1, 0, 1, 2, 3])
+    result = stages.select_candidate([row], trunk)
+    assert result.asset.parents.tolist() == [-1, 0, 1, 1, 3]
+    assert "split_mirrored_links" in result.quality["repairs"]
+    assert row.parents.tolist() == [-1, 0, 1, 2, 3]
+
+
+def test_redundant_cross_link_tip_merges_into_existing_sibling(trunk):
+    row = candidate(0, [[0, 0, 0], [.04, 0, .05], [-.04, 0, .05], [-.04, 0, .05]],
+                    [-1, 0, 0, 1])
+    result = stages.select_candidate([row], trunk)
+    assert result.asset.parents.tolist() == [-1, 0, 0]
+    assert result.asset.joint_names == row.joint_names[:3]
+    assert "prune_duplicate_tips" in result.quality["repairs"]
+
+
+def test_crossing_chain_requires_mirror_and_midline_evidence(trunk):
+    row = candidate(0, [[0, 0, 0], [.04, 0, .05], [-.04, .05, .05]], [-1, 0, 1])
+    surface, (result,), _ = ranking(trunk, row)
+    assert not repair_module.split_mirrored_links(result.asset, surface)
+    result.asset.joints[2, 1] = 0
+    surface.axis = None
+    assert not repair_module.split_mirrored_links(result.asset, surface)
+    surface.axis = 0
+    result.asset.joints[0, 0] = .03
+    assert not repair_module.split_mirrored_links(result.asset, surface)
+    np.testing.assert_array_equal(result.asset.parents, [-1, 0, 1])
+
+
 def test_scoring_and_repair_honor_cancellation(trunk):
     row = candidate(0, [[-.9, 0, 0], [.9, 0, 0]], [-1, 0])
     surface, ranked, _ = ranking(trunk, row)

@@ -90,16 +90,22 @@ class Prediction:
 
 
 def _predictions(candidates, mesh, cancellation, request_id):
-    """Only repair the winner, unless export needs a same-batch fallback."""
-    from src.rig_package.skeleton.scoring import rank
+    """Compare repaired candidates, retaining the same-batch export fallbacks."""
+    from src.rig_package.skeleton.scoring import rank, score_appendages
     from src.rig_package.skeleton.repair import repair
 
     check = cancellation.raise_if_cancelled
     surface, ranked, excluded = rank(mesh, candidates, check)
+    # Keep a fixed set of reference peers for every repair. Only the final
+    # ranking depends on the repaired candidates and appendage evidence.
+    repaired = [repair(surface, original, ranked, check) for original in ranked]
+    check()
+    score_appendages(surface, [result for result, _ in repaired])
+    repaired.sort(key=lambda pair: pair[0].key)
     logger.debug("[%s] skeleton ranking=%s excluded=%s", request_id,
-                 [(r.index, r.score, r.parts) for r in ranked], excluded)
-    for original in ranked:
-        result, repairs = repair(surface, original, ranked, check)
+                 [(r.index, r.score, r.parts) for r, _ in repaired], excluded)
+    for result, repairs in repaired:
+        check()
         quality = result.quality(repairs)
         logger.info("[%s] candidate=%d quality=%s", request_id, result.index, quality)
         yield Prediction(result.asset, index=result.index, quality=quality), surface

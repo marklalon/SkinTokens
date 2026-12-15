@@ -43,6 +43,56 @@ def _merge(asset, surface):
         asset.set_order(keep.tolist())
 
 
+def split_mirrored_links(asset, surface):
+    """Undo a serialized pair of lateral branches at a central attachment.
+
+    A -> B -> mirror(B) should fork at A. Require a transverse return
+    across the detected plane, a midline stem and a non-collinear fork.
+    Generic joint names carry no reliable anatomical information.
+    """
+    if surface.axis != 0:
+        return []
+    scale = surface.scale
+    j, parents = asset.joints, asset.parents
+    x = j[:, 0] - surface.center[0]
+    degrees = np.bincount(parents[1:], minlength=asset.J)
+    drop, changes = [], []
+    for tip in range(1, asset.J):
+        side = parents[tip]
+        anchor = parents[side]
+        if anchor < 0 or x[tip] * x[side] >= 0 or abs(x[anchor]) > .006 * scale:
+            continue
+        span = abs(x[side] - x[tip])
+        if span < .016 * scale or abs((x[side] + x[tip]) / 2 - x[anchor]) > .003 * scale:
+            continue
+        if norm(j[side, 1:] - j[tip, 1:]) > min(.005 * scale, .12 * span):
+            continue
+        offset = norm(j[anchor, 1:] - j[side, 1:])
+        if not .15 * span < offset < 2 * span:
+            continue
+        stem = parents[anchor]
+        if stem >= 0 and abs(x[stem]) > .012 * scale and degrees[anchor] < 2:
+            continue
+        # If the correct sibling already exists, discard only a redundant
+        # terminal. Never discard a subtree to correct one edge.
+        siblings = np.flatnonzero(parents == anchor)
+        matches = siblings[norm(j[siblings] - j[tip]) < .003 * scale]
+        if degrees[tip] == 0 and len(matches):
+            # set_order transfers any existing weights to the retained joint.
+            parents[tip] = matches[0]
+            drop.append(tip)
+        else:
+            parents[tip] = anchor
+            degrees[anchor] += 1
+            if not changes:
+                changes.append("split_mirrored_links")
+        degrees[side] -= 1
+    if drop:
+        asset.delete_joints(drop)
+        changes.append("prune_duplicate_tips")
+    return changes
+
+
 def _move(asset, ids, delta, surface):
     """Limit a change to a fraction of the shorter incident edge."""
     if not len(ids):
@@ -132,7 +182,7 @@ def _extend(asset, surface):
     _move(asset, ids[use], delta, surface)
 
 
-_EDITS = (_collapse, _merge, _center, _smooth, _mirror, _extend)
+_EDITS = (_collapse, _merge, split_mirrored_links, _center, _smooth, _mirror, _extend)
 
 
 def _improves(old, new, scale):
@@ -157,11 +207,12 @@ def repair(surface, current, ranked, check):
         proposal = replace(source, matrix_local=source.matrix_local.copy(),
                            parents=source.parents.copy(), joint_names=source.joint_names.copy())
         try:
-            edit(proposal, surface)
+            structural = edit is split_mirrored_links
+            edits = edit(proposal, surface)
             if (np.array_equal(proposal.joints, source.joints)
                     and np.array_equal(proposal.parents, source.parents)):
                 continue
-            changes = [edit.__name__.lstrip("_")]
+            changes = edits if structural else [edit.__name__.lstrip("_")]
             if edit is _collapse:
                 # Reparenting can itself expose identical siblings. Validate
                 # that group as a unit so neither defect blocks the other.
@@ -173,7 +224,9 @@ def repair(surface, current, ranked, check):
         except GenerationError:
             continue
         finalize(surface, result, ranked)
-        if _improves(current, result, surface.scale):
+        # A false cross-link can improve the distance score by spanning empty
+        # space. A verified mirror fork takes precedence over that score.
+        if structural or _improves(current, result, surface.scale):
             current = result
             applied.extend(changes)
     return current, applied

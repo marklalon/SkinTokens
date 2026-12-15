@@ -7,6 +7,8 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial.distance import cdist
 
+from ..appendages import area_probes, detect
+
 
 def norm(v):
     return np.linalg.norm(v, axis=-1)
@@ -45,19 +47,9 @@ def nearest_bones(points, joints, parents, check=None):
     return np.concatenate(distances), np.concatenate(owners)
 
 
-def _sample(vertices, faces, count=4096):
-    """Stratified by area, independent of global RNG and candidate order."""
-    area = np.empty(len(faces))
-    for i in range(0, len(faces), 65536):
-        a, b, c = vertices[faces[i:i + 65536]].transpose(1, 0, 2)
-        area[i:i + len(a)] = norm(np.cross(b - a, c - a))
-    cdf = area.cumsum()
-    if not len(cdf) or cdf[-1] <= 0:
-        return None
-    ids = cdf.searchsorted((np.arange(count) + 0.5) * cdf[-1] / count)
+def _sample(vertices, faces, probes):
+    points, ids, _ = probes
     a, b, c = vertices[faces[ids]].transpose(1, 0, 2)
-    u, v = np.random.default_rng(0).random((2, count, 1))
-    points = a + np.sqrt(u) * ((1 - v) * (b - a) + v * (c - a))
     normals = unit(np.cross(b - a, c - a))
 
     # Give small disconnected parts a modest boost. UV seams can also split
@@ -67,7 +59,7 @@ def _sample(vertices, faces, count=4096):
                        shape=(len(vertices), len(vertices)))
     _, labels = connected_components(graph, directed=False)
     parts = labels[faces[ids, 0]]
-    fractions = np.bincount(parts)[parts] / count
+    fractions = np.bincount(parts)[parts] / len(ids)
     return points, normals, np.clip((0.1 / fractions) ** 0.5, 1, 2)
 
 
@@ -84,14 +76,15 @@ class Surface:
         self.thin_shell = False
         self.faces = faces
         self.scene = None
-        sample = _sample(vertices, faces)
-        if sample is None:
+        probes = area_probes(vertices, faces)
+        self.appendages, _ = detect(vertices, faces, probes)
+        if probes is None:
             self.points = vertices[:4096]
             self.radius = np.full(len(self.points), self.scale * 0.04)
             self.weights = np.ones(len(self.points))
             return
 
-        self.points, normals, weights = sample
+        self.points, normals, weights = _sample(vertices, faces, probes)
         self.scene = EmbreeScene()
         self.triangles = TriangleMesh(self.scene, vertices, faces)
         # Cast from just inside the surface. A trustworthy opposite wall
