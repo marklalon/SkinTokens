@@ -222,6 +222,7 @@ async def _run(args) -> None:
             "missing dependency 'websockets'; install it with: pip install websockets"
         ) from exc
 
+    skeleton_only = getattr(args, "skeleton_only", False)
     ws_url = _websocket_url(args.server)
     with open(args.input, "rb") as f:
         file_data = f.read()
@@ -239,10 +240,12 @@ async def _run(args) -> None:
         "seed": args.seed,
         "output": args.output_format,
     }
+    if skeleton_only:
+        payload["skeleton_only"] = True
     if token := getattr(args, "access_token", None):
         payload["auth"] = {"access_token": token}
     # Parsed before connecting, so an input that cannot be rigged fails early.
-    rebuild = _rebuilder(file_data, filename, args.auto_ground) if args.output_format == "rig" else None
+    rebuild = _rebuilder(file_data, filename, args.auto_ground) if args.output_format == "rig" and not skeleton_only else None
 
     progress = ProgressDisplay()
     started_at = time.monotonic()
@@ -300,7 +303,9 @@ async def _run(args) -> None:
                     elif stage == "done":
                         payload_sizes = message.get("payload_sizes")
                         result_format = message.get("format", args.output_format)
-                        if result_format not in ("rig", "glb"):
+                        if skeleton_only and result_format != "skeleton":
+                            raise RuntimeError("server did not return a skeleton")
+                        if result_format not in ("rig", "glb", "skeleton"):
                             raise RuntimeError(f"server sent an unknown format {result_format!r}")
                         if result_format == "rig" and rebuild is None:
                             rebuild = _rebuilder(file_data, filename, args.auto_ground)
@@ -347,6 +352,7 @@ def main() -> None:
                         help="Seed for the point sampling; the same seed and --num-samples reproduce the same "
                              "outputs (default: random, printed after the run)")
 
+    parser.add_argument("--skeleton-only", action="store_true", help="Request joint hierarchy JSON in input coordinates")
     parser.add_argument("--output-format", choices=("rig", "glb"), default="rig",
                         help="What the server sends: 'rig' (default), the skeleton and skin, "
                              "added here to the input file (materials and textures kept); "
@@ -361,12 +367,15 @@ def main() -> None:
                              "site's relay (default: SKINTOKENS_ACCESS_TOKEN)")
     parser.add_argument("--timeout", type=int, default=30, help="Connection timeout seconds")
     args = parser.parse_args()
+    if args.skeleton_only and args.output_format == "glb":
+        parser.error("--skeleton-only returns JSON and cannot be combined with --output-format glb")
     if not args.auto_ground and args.output_format == "glb":
         parser.error("--no-auto-ground needs --output-format rig (the server's GLB is always grounded)")
 
     if args.output is None:
         input_name = os.path.splitext(os.path.basename(args.input))[0]
-        args.output = f"outputs/{input_name}_skined.glb"
+        args.output = (f"outputs/{input_name}_skeleton.json" if args.skeleton_only
+                       else f"outputs/{input_name}_skined.glb")
 
     try:
         asyncio.run(_run(args))

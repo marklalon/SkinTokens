@@ -79,7 +79,7 @@ from src.model.tokenrig import TokenRigResult
 from src.tokenizer.parse import get_tokenizer
 from src.server.spec import get_model
 from src.paths import EXPERIMENTS_DIR
-from src.rig_package.parser.glb import transfer_rigging
+from src.rig_package.parser.glb import load_scene, skeleton_json, transfer_rigging
 from src.model import decode_attention
 from src.model.grammar import enable_cuda_deferred_stop
 from src.server import config as server_config
@@ -178,6 +178,7 @@ def run_rig(
     seed: int,
     num_samples: int = 1,
     auto_ground: bool = True,
+    skeleton_only: bool = False,
 ):
     """Rig each file with greedy decoding: ``num_samples`` rigs per file, each
     from its own point sampling of the mesh, all reproducible from ``seed``."""
@@ -258,7 +259,7 @@ def run_rig(
             for k, v in batch.items()
         }
 
-        # Inputs are plain meshes: the model always generates skeleton + skin.
+        # Inputs are plain meshes: the model generates the skeleton.
         batch.pop("skeleton_tokens", None)
         batch.pop("skeleton_mask", None)
 
@@ -273,7 +274,7 @@ def run_rig(
         with seeded_rng(seed), torch.inference_mode():
             preds: List[TokenRigResult] = model.predict_step(
                 batch,
-                make_asset=True,
+                make_asset=True, skeleton_only=skeleton_only,
             )["results"]
         synchronize_inference_device()
         inference_elapsed = time.perf_counter() - inference_started_at
@@ -290,13 +291,17 @@ def run_rig(
             out_path.parent.mkdir(parents=True, exist_ok=True)
 
             with seeded_rng(derive_seed(seed, sample_idx)):
-                transfer_rigging(
-                    source_asset=asset,
-                    target_path=asset.path,
-                    export_path=str(out_path),
-                    group_per_vertex=4,
-                    auto_ground=auto_ground,
-                )
+                if skeleton_only:
+                    out_path = out_path.with_suffix(".json")
+                    out_path.write_bytes(skeleton_json(asset, load_scene(asset.path), auto_ground))
+                else:
+                    transfer_rigging(
+                        source_asset=asset,
+                        target_path=asset.path,
+                        export_path=str(out_path),
+                        group_per_vertex=4,
+                        auto_ground=auto_ground,
+                    )
 
             print(f"[OK] Exported: {out_path}")
 
@@ -336,6 +341,7 @@ def run_cli(args):
         seed=seed,
         num_samples=args.num_samples,
         auto_ground=args.auto_ground,
+        skeleton_only=args.skeleton_only,
     )
 
 
@@ -350,6 +356,7 @@ if __name__ == "__main__":
                         help="Seed for the point sampling; the same seed and --num-samples reproduce "
                              "the same outputs (default: random, printed)")
 
+    parser.add_argument("--skeleton-only", action="store_true", help="Skip skin inference and export joint hierarchy to JSON")
     parser.add_argument("--auto-ground", action=argparse.BooleanOptionalAction, default=True,
                         help="Move the rigged model so its bottom sits on Z=0 "
                              "(default: on; --no-auto-ground keeps it in place)")

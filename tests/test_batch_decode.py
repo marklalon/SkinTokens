@@ -324,11 +324,15 @@ def test_exact_tokens_at_skeleton_branch_skin_and_eos_boundaries(model, compile_
             prefix = sequence[:prefix_len]
             extra = model.transformer.get_input_embeddings()(torch.tensor(prefix, device="cuda", dtype=torch.long))
             return i, torch.cat([embeds, extra]), start + prefix
-        arrivals = {0: [prompt(i) for i in range(4)], 2: [prompt(4)]}
+        # Mix both stop tokens in a single batch, then reuse the freed slot.
+        skeleton_only = prefix_len == 0
+        decoder.insert(*prompt(0), skeleton_only=skeleton_only)
+        arrivals = {0: [prompt(i) for i in range(1, 4)], 2: [prompt(4)]}
         finished, _ = run_rows(decoder, arrivals)
         assert set(finished) == set(range(5))
-        for ids in finished.values():
-            assert ids.tolist() == sequence[prefix_len:prefix_len + max_new]
+        for key, ids in finished.items():
+            expected = sequence[:sequence.index(tok.eos) + 1] if key == 0 and skeleton_only else sequence
+            assert ids.tolist() == expected[prefix_len:prefix_len + max_new]
     finally:
         hook.remove()
 

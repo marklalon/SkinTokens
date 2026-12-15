@@ -1011,7 +1011,7 @@ async def ws_generate(ws: WebSocket):
             "elapsed_sec": round(time.time() - t0, 2),
             "progress": 100,
             "request_id": request_id,
-            "format": params.output,
+            "format": "skeleton" if params.skeleton_only else params.output,
             "payload_size": len(frame),
             "payload_sizes": [len(payload) for payload in payloads],
         }

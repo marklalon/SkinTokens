@@ -511,3 +511,23 @@ def test_more_influences_than_the_format_carries_are_refused(tmp_path):
                               group_per_vertex=None)
     with pytest.raises(ValueError, match="influences per vertex"):
         encode_rig_payload(scene, rig)
+
+
+def test_skeleton_export_matches_unshifted_rig(tmp_path):
+    from src.server import stages
+    from src.server.config import GenParams
+    from src.server.worker import Cancellation
+
+    path = _instances(tmp_path / "input.glb")
+    asset, skin = _predicted(path, 3, False)
+    scene = load_scene(str(path))
+    rig = transfer_rig(asset, scene, skin=skin)
+    data, = stages.export_samples(
+        [SimpleNamespace(asset=asset)], GenParams(seed=1, skeleton_only=True), "t",
+        Cancellation(), None, scene=scene)
+    result = json.loads(data)
+    assert set(result) == {"parents", "joint_names", "joints", "up_axis"}
+    assert result["up_axis"] == "Y"
+    assert result["parents"] == asset.parents.tolist()
+    assert result["joint_names"] == list(asset.joint_names)
+    np.testing.assert_allclose(result["joints"], rig.joints)

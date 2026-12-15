@@ -331,7 +331,7 @@ def run_inference(batch: dict, params: GenParams, request_id: str,
         k: v.to(state.model.device, non_blocking=True) if isinstance(v, Tensor) else v
         for k, v in batch.items()
     }
-    # Inputs are plain meshes: the model always generates skeleton + skin.
+    # Inputs are plain meshes: the model generates the skeleton.
     batch.pop("skeleton_tokens", None)
     batch.pop("skeleton_mask", None)
 
@@ -370,7 +370,7 @@ def run_inference(batch: dict, params: GenParams, request_id: str,
         # few influences per vertex it writes (see export_samples).
         preds: List[TokenRigResult] = state.model.predict_step(
             batch, make_asset=True, progress_callback=progress_callback or None,
-            interpolate_skin=False,
+            interpolate_skin=False, skeleton_only=params.skeleton_only,
         )["results"]
 
     preds = [
@@ -472,6 +472,7 @@ class _Request:
     vertices: Any  # (S, P, 3) numpy, the sampled points
     prompts: List[Optional[dict]]  # per sample (TokenRig.prepare_prompts)
     predictions: List[Optional[Prediction]]
+    skeleton_only: bool = False
     percent: int = 10
 
     @property
@@ -528,10 +529,10 @@ class _Scheduler:
             vertices = torch.from_numpy(infer_input.vertices).to(device)
             normals = torch.from_numpy(infer_input.normals).to(device)
             with seeded_rng(gen.seed):
-                prompts = state.model.prepare_prompts(vertices, normals, infer_input.cls)
+                prompts = state.model.prepare_prompts(vertices, normals, infer_input.cls, skeleton_only=gen.skeleton_only)
             del vertices, normals
             request = _Request(job, request_id, gen.seed, reporter, infer_input.mesh,
-                               infer_input.vertices, prompts, [None] * len(prompts))
+                               infer_input.vertices, prompts, [None] * len(prompts), gen.skeleton_only)
             reporter.report(10, "model sampling")
         except Exception as exc:
             job.fail(exc)
@@ -549,7 +550,7 @@ class _Scheduler:
             prompt = request.prompts[sample]
             try:
                 self.decoder.insert((job_id, sample), prompt["inputs_embeds"],
-                                    prompt["start_tokens"])
+                                    prompt["start_tokens"], skeleton_only=request.skeleton_only)
             except ValueError as exc:
                 self.drop(request, exc)
 
@@ -577,10 +578,11 @@ class _Scheduler:
             with seeded_rng(request.seed):
                 result = model.result_from_ids(
                     prompt["start_tokens"], finished.generated_ids.to(model.device),
-                    prompt["cond"], prompt["cond_latents"], progress_callback=report)
+                    prompt["cond"], prompt["cond_latents"], progress_callback=report,
+                    skeleton_only=request.skeleton_only)
             del prompt
             model.attach_asset(result, request.mesh, request.vertices[sample].astype("float32"),
-                               interpolate_skin=False)
+                               interpolate_skin=False, skeleton_only=request.skeleton_only)
             asset = result.asset
             skin = finish_skin(asset, request.request_id, sample, device=_skin_device())
             if skin is not None:

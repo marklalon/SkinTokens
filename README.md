@@ -127,11 +127,20 @@ python demo.py --input examples/giraffe.glb --output results/giraffe.glb
 
 # Recursively process a directory, keeping relative paths under results/
 python demo.py --input examples/ --output results/
+
+# Joint hierarchy only, in the original scene coordinates
+python demo.py --input examples/ --output results/ --skeleton-only --no-auto-ground
 ```
 
 `demo.py` exports a skinned-mesh-only `.glb`, without materials or textures. For a single file, the default output is `outputs/{input_name}_bind.glb`; specify an explicit output directory for directory inputs. Multiple samples add `_0`, `_1`, etc. to the output stem. Both the CLI and Python client ground the result by default; pass `--no-auto-ground` to preserve placement (the client requires `--output-format rig` for this option).
 
-Inputs may be `.glb` or `.gltf`. Local CLI input can reference adjacent resources; server uploads and the Python client require embedded geometry buffers, since only one file is sent. Embed images as well for a self-contained result. Existing skins are not used to condition generation: the skeleton and weights are always generated anew. Only triangle geometry is processed (triangle strips/fans are triangulated); points and lines are ignored during inference, and files without triangles are rejected. Geometry I/O is native Python/NumPy/SciPy (`src/rig_package/glb_io`) — Blender (`bpy`) is not required, and FBX is not supported (convert FBX to GLB first). Draco/meshopt-compressed GLBs and the `EXT_mesh_gpu_instancing` extension are not supported; expand instances before importing.
+### Skeleton-only inference
+
+Pass `skeleton_only=True` to `model.predict_step(batch, make_asset=True, skeleton_only=True)` or use `--skeleton-only` with either Python CLI. The predicted asset has no skin. Each JSON file contains parallel arrays of `joint_names`, `parents` (zero-based indices, -1 for roots), and `joints` (world-space XYZ positions in glTF units, `up_axis` is Y). The local demo grounds the skeleton by default. Use `--no-auto-ground` to match the server, which preserves input placement for skeletons.
+
+For WebSocket requests send `"skeleton_only": true` and omit `output`. The done message reports `"format": "skeleton"` and each sample in the binary frame is UTF-8 JSON.
+
+Inputs may be `.glb` or `.gltf`. Local CLI input can reference adjacent resources; server uploads and the Python client require embedded geometry buffers, since only one file is sent. Embed images as well for a self-contained result. Existing skins are ignored during generation. Only triangle geometry is processed (triangle strips/fans are triangulated); points and lines are ignored during inference, and files without triangles are rejected. Geometry I/O is native Python/NumPy/SciPy (`src/rig_package/glb_io`) — Blender (`bpy`) is not required, and FBX is not supported (convert FBX to GLB first). Draco/meshopt-compressed GLBs and the `EXT_mesh_gpu_instancing` extension are not supported; expand instances before importing.
 
 ### Docker (NVIDIA GPU)
 
@@ -268,6 +277,7 @@ WebSocket API take those and `output`, the result format:
 
 | Parameter | Default | Description |
 | --- | --- | --- |
+| `--skeleton-only` (WebSocket `skeleton_only`) | false | Stop at the skeleton EOS and export JSON. Skips Skin VAE conditioning, skin token generation, weight decoding and interpolation. |
 | `--num-samples` (WebSocket: `num_samples`) | 1 | Rigs per input. The server rejects values above `SKINTOKENS_MAX_NUM_SAMPLES` (standalone default: 1; Compose: 4; configurable from 1 to 8). Each sample uses its own point sampling; different rigs are not guaranteed. The local CLI only enforces a minimum of 1. |
 | `--seed` (WebSocket: `seed`) | random | Seed for point sampling, in `[0, 2**63)`. Without it a random seed is printed by the CLI/client and returned in every server `done` message. Exact rig reproducibility also depends on deterministic kernels, the execution path and batching, as described above. |
 | `--output-format` (WebSocket: `output`) | `rig` | What the server sends: `rig`, a rig payload that the client turns into the uploaded file with the skeleton and skin added (see [Server Results: Rig Payloads](#server-results-rig-payloads)); or `glb`, the server's skinned-mesh-only GLB, served only with `SKINTOKENS_ENABLE_GLB_OUTPUT=1`. |

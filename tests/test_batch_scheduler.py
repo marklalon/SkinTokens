@@ -45,7 +45,7 @@ class FakeDecoder:
     def free(self):
         return self.slots - len(self.rows)
 
-    def insert(self, key, inputs_embeds, start_tokens):
+    def insert(self, key, inputs_embeds, start_tokens, skeleton_only=False):
         assert self.free
         self.rows[key] = inputs_embeds.shape[0]
         self.inserted.append(key)
@@ -73,17 +73,17 @@ class FakeModel:
     device = torch.device("cpu")
     tokens_per_skin = 2
 
-    def prepare_prompts(self, vertices, normals, cls):
+    def prepare_prompts(self, vertices, normals, cls, skeleton_only=False):
         return [{"inputs_embeds": torch.zeros(max(1, abs(int(v[0, 0]))), 4),
                  "start_tokens": [0, 1], "cond": v, "cond_latents": None,
                  "fail": bool(v[0, 0] < 0)} for v in vertices]
 
-    def result_from_ids(self, start_tokens, generated_ids, cond, cond_latents, progress_callback=None):
+    def result_from_ids(self, start_tokens, generated_ids, cond, cond_latents, progress_callback=None, skeleton_only=False):
         if cond[0, 0] < 0:
             raise ValueError("undecodable skeleton")
         return SimpleNamespace(length=int(cond[0, 0]))
 
-    def attach_asset(self, res, mesh, sampled_vertices, interpolate_skin=True):
+    def attach_asset(self, res, mesh, sampled_vertices, interpolate_skin=True, skeleton_only=False):
         res.asset = SimpleNamespace(mesh=mesh, length=res.length)
         return res
 

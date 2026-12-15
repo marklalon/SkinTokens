@@ -428,3 +428,14 @@ def test_compose_commits_no_relay_secret():
         assert name not in compose
     assert not re.search(r"mcxsk_[A-Za-z0-9_-]{20,}", compose)
     assert ".env" in (root / ".gitignore").read_text(encoding="utf-8").split()
+
+
+def test_client_saves_skeleton_without_rebuilding_glb(pool, tmp_path):
+    async def run():
+        async with uvicorn_server() as (_, port):
+            args = client_args(tmp_path, port, num_samples=1, skeleton_only=True,
+                               output=str(tmp_path / "out.json"))
+            await skintokens_client._run(args)
+
+    asyncio.run(run())
+    assert (tmp_path / "out.json").read_bytes() == payload(0)

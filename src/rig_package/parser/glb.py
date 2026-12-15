@@ -8,6 +8,7 @@ world space (skinned meshes in bind space), so ``matrix_world`` is identity.
 from __future__ import annotations
 
 import io
+import json
 import os
 from typing import Optional
 
@@ -322,19 +323,7 @@ def transfer_rigging(
     return out.getvalue() if export_path is None else None
 
 
-def transfer_rig(
-    source_asset: Asset,
-    scene: Scene,
-    group_per_vertex: int=4,
-    auto_ground: bool=False,
-    max_points: Optional[int]=None,
-    do_not_normalize: bool=False,
-    skin: Optional[ndarray | SparseSkin]=None,
-    weight_bits: int=16,
-) -> SkinnedRig:
-    """The rig :func:`transfer_rigging` writes into ``scene``'s GLB (same
-    arguments), without writing it: what a rig payload carries
-    (:mod:`src.rig_package.glb_io.rig_payload`)."""
+def _aligned_joints(source_asset, scene, max_points=None):
     assert source_asset.matrix_local is not None
     assert source_asset.parents is not None
     source_vertices = source_asset.vertices
@@ -348,7 +337,38 @@ def transfer_rig(
     T = estimate_similarity_transform(src=source_vertices, tgt=target_vertices, max_points=max_points or 4096)
     target_joints = source_joints @ T[:3, :3].T + T[:3, 3]
 
-    J = len(source_joints)
+    return target_vertices, target_joints, T
+
+
+def skeleton_json(asset: Asset, scene: Scene, auto_ground: bool = False) -> bytes:
+    """World-space joint heads in glTF coordinates, without skin or geometry."""
+    vertices, joints, _ = _aligned_joints(asset, scene)
+    if auto_ground:
+        joints[:, 2] -= vertices[:, 2].min()
+    return json.dumps({
+        "joint_names": [str(name) for name in asset.joint_names],
+        "parents": asset.parents.tolist(),
+        "joints": _to_y_up(joints).tolist(),
+        "up_axis": "Y",
+    }, allow_nan=False).encode("utf-8")
+
+
+def transfer_rig(
+    source_asset: Asset,
+    scene: Scene,
+    group_per_vertex: int=4,
+    auto_ground: bool=False,
+    max_points: Optional[int]=None,
+    do_not_normalize: bool=False,
+    skin: Optional[ndarray | SparseSkin]=None,
+    weight_bits: int=16,
+) -> SkinnedRig:
+    """The rig :func:`transfer_rigging` writes into ``scene``'s GLB (same
+    arguments), without writing it: what a rig payload carries
+    (:mod:`src.rig_package.glb_io.rig_payload`)."""
+    target_vertices, target_joints, T = _aligned_joints(source_asset, scene, max_points)
+    source_vertices = source_asset.vertices
+    J = len(target_joints)
     source_skin = source_asset.skin if skin is None else skin
     if source_skin is None:
         skin = np.zeros((len(target_vertices), J), dtype=np.float32)

@@ -210,7 +210,7 @@ def export_samples(preds: list, params: GenParams, request_id: str,
     """
     from src.data.seeding import derive_seed, seeded_rng
     from src.rig_package.glb_io import InputLimits, encode_rig_payload, write_skinned_glb
-    from src.rig_package.parser.glb import transfer_rig
+    from src.rig_package.parser.glb import skeleton_json, transfer_rig
 
     sample_count = max(len(preds), 1)
     outputs: list[bytes] = []
@@ -223,6 +223,11 @@ def export_samples(preds: list, params: GenParams, request_id: str,
 
         asset = pred.asset
         assert asset is not None
+        if params.skeleton_only:
+            with seeded_rng(derive_seed(params.seed, sample_idx)):
+                outputs.append(skeleton_json(asset, scene))
+            _report_sample_progress(progress_callback, sample_count, sample_idx, "exported")
+            continue
         skin = getattr(pred, "skin", None)
         if skin is None:
             skin = finish_skin(asset, request_id, sample_idx)

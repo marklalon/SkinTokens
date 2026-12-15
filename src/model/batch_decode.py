@@ -147,6 +147,7 @@ class BatchDecoder:
         self._init_states: Dict[tuple, tuple] = {}
 
         long = dict(dtype=torch.long, device=self.device)
+        self._stop_id = torch.full((slots,), self.eos, **long)
         self._tok = torch.zeros(slots, **long)
         self._pos = torch.zeros(slots, **long)
         self._state = torch.zeros(slots, **long)
@@ -193,7 +194,7 @@ class BatchDecoder:
         return state
 
     @torch.inference_mode()
-    def insert(self, key: Any, inputs_embeds: Tensor, start_tokens: Sequence[int]) -> None:
+    def insert(self, key: Any, inputs_embeds: Tensor, start_tokens: Sequence[int], skeleton_only=False) -> None:
         """Prefill a row and put it in the next free slot. *inputs_embeds* is
         its ``(L, hidden)`` prompt, *start_tokens* the token part of it."""
         from transformers import DynamicCache
@@ -240,7 +241,9 @@ class BatchDecoder:
         self._position[slot] = 0
         self._out[slot, 0:1].copy_(first)
         self._generated[slot] = 1
-        self._done[slot:slot + 1].copy_((first == self.eos) | (self.max_new_tokens <= 1))
+        stop_id = self._grammar_kwargs["switch_id"] if skeleton_only else self.eos
+        self._stop_id[slot] = stop_id
+        self._done[slot:slot + 1].copy_((first == stop_id) | (self.max_new_tokens <= 1))
         self._write_status(slot)
         self._rows.append(_Row(key, slot))
 
@@ -280,7 +283,7 @@ class BatchDecoder:
                 t[dst].copy_(t[src])
         for t in (self._tok, self._pos, self._state, self._is_branch, self._bones,
                   self._skin_count, self._switch_len, self._position, self._generated,
-                  self._done, self._out):
+                  self._done, self._stop_id, self._out):
             t[dst] = t[src]
         self._status[:, dst] = self._status[:, src]
 
@@ -321,7 +324,7 @@ class BatchDecoder:
         out_ids = self._out[:b]
         out_ids.scatter_(1, index, torch.where(active, new, out_ids.gather(1, index)[:, 0])[:, None])
         generated_next = generated + active.long()
-        done_next = done | (new == self.eos) | (generated_next >= self.max_new_tokens)
+        done_next = done | (new == self._stop_id[:b]) | (generated_next >= self.max_new_tokens)
         generated.copy_(generated_next)
         done.copy_(done_next)
         tok.copy_(new)

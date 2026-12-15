@@ -162,6 +162,7 @@ class GenParams(BaseModel):
     ``"glb"``. The server refuses formats not in :data:`OUTPUT_FORMATS`."""
     num_samples: int = Field(default=1, ge=1, le=MAX_NUM_SAMPLES)
     seed: int | None = Field(default=None, ge=0, le=MAX_SEED)
+    skeleton_only: bool = False
     output: Literal["rig", "glb"] = "rig"
 
     def with_seed(self) -> "GenParams":

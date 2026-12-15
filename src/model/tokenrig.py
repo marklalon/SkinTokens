@@ -396,6 +396,7 @@ class TokenRig(ModelSpec):
         num_joints: int|None=None,
         parents: Tensor|None=None,
         progress_callback=None,
+        skeleton_only: bool=False,
         **kwargs,
     ) -> List[TokenRigResult]:
         """Greedily decode one rig per point cloud, all clouds in one batch.
@@ -406,6 +407,8 @@ class TokenRig(ModelSpec):
         on its point cloud (and the batch size S, through kernel selection).
         """
         assert isinstance(self.vae.model, SkinFSQCVAEModel)
+        if skeleton_only and skeleton_tokens is not None:
+            raise ValueError("skeleton_only expects a mesh without a supplied skeleton")
         fixed = FIXED_DECODING_KWARGS & kwargs.keys()
         if fixed:
             raise TypeError(f"decoding is fixed to greedy search; do not pass {sorted(fixed)}")
@@ -414,7 +417,7 @@ class TokenRig(ModelSpec):
         assert vertices.dim() == 3 and normals.shape == vertices.shape, 'expected (S, N, 3) point clouds'
         num_samples = vertices.shape[0]
 
-        cond, cond_latents, learned_mesh_cond = self.encode_condition(vertices, normals)
+        cond, cond_latents, learned_mesh_cond = self.encode_condition(vertices, normals, skeleton_only)
         device = cond.device
         start_tokens = torch.tensor(
             [self.prompt_tokens(cls=cls, skeleton_tokens=skeleton_tokens,
@@ -457,7 +460,7 @@ class TokenRig(ModelSpec):
             inputs_embeds=inputs_embeds,
             bos_token_id=self.tokenizer.bos,
             # tokenizer.eos ends the skeleton; skin codes follow until self.eos.
-            eos_token_id=self.eos,
+            eos_token_id=self.tokenizer.eos if skeleton_only else self.eos,
             pad_token_id=self.tokenizer.pad,
             logits_processor=logits_processor,
             # Greedy: the grammar masks the logits, then the argmax is taken.
@@ -469,7 +472,8 @@ class TokenRig(ModelSpec):
             progress_callback(74, f"preparing for export...")
 
         return [
-            self.result_from_ids(start_tokens[i], results[i], cond[i], cond_latents[i],
+            self.result_from_ids(start_tokens[i], results[i], cond[i], None if skeleton_only else cond_latents[i],
+                                 skeleton_only=skeleton_only,
                                  only_ids=only_ids, return_decode_dict=return_decode_dict,
                                  progress_callback=progress_callback)
             for i in range(num_samples)
@@ -478,11 +482,15 @@ class TokenRig(ModelSpec):
     # The pieces of :meth:`generate`, also used by the continuous-batching
     # decoder (src/model/batch_decode.py), which runs the token loop itself.
 
-    def encode_condition(self, vertices: Tensor, normals: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    def encode_condition(self, vertices: Tensor, normals: Tensor, skeleton_only=False) -> Tuple[Tensor, Tensor|None, Tensor]:
         """``(S, N, 3)`` point clouds → ``(cond, cond_latents, mesh_cond)``: the
         skin VAE's condition and latents, and the LLM's mesh-condition embeddings
         ``(S, L, hidden)``. Run under bf16 autocast, as :meth:`generate` does."""
         cond = torch.cat([vertices, normals], dim=-1)  # (S, N, 6)
+        if skeleton_only:
+            return cond, None, encode_mesh_cond(
+                self.mesh_encoder, self.output_proj, self.tokens_skin_cond,
+                {'vertices': vertices, 'normals': normals})
         # A fixed seed for the VAE's own point subsample: the clouds are already
         # randomly sampled (and shuffled), so this only removes a second,
         # unseeded source of run-to-run variation.
@@ -512,27 +520,27 @@ class TokenRig(ModelSpec):
 
     @torch.inference_mode()
     @torch.autocast(device_type='cuda', dtype=torch.bfloat16)
-    def prepare_prompts(self, vertices: Tensor, normals: Tensor, cls: str|None=None) -> List[Dict]:
+    def prepare_prompts(self, vertices: Tensor, normals: Tensor, cls: str|None=None, skeleton_only=False) -> List[Dict]:
         """One decoding prompt per ``(S, N, 3)`` point cloud of a plain mesh:
         ``inputs_embeds`` ``(L, hidden)`` (mesh condition, then ``[bos, cls]``),
         ``start_tokens``, and the ``cond``/``cond_latents`` its skin decodes from."""
         if vertices.dim() == 2:
             vertices, normals = vertices.unsqueeze(0), normals.unsqueeze(0)
-        cond, cond_latents, mesh_cond = self.encode_condition(vertices, normals)
+        cond, cond_latents, mesh_cond = self.encode_condition(vertices, normals, skeleton_only)
         start_tokens = self.prompt_tokens(cls=cls)
         start_embed = self.transformer.get_input_embeddings()(
             torch.tensor([start_tokens], device=cond.device))
         return [
             {"inputs_embeds": torch.cat([mesh_cond[i:i + 1], start_embed], dim=1)[0],
-             "start_tokens": start_tokens, "cond": cond[i], "cond_latents": cond_latents[i]}
+             "start_tokens": start_tokens, "cond": cond[i], "cond_latents": None if skeleton_only else cond_latents[i]}
             for i in range(cond.shape[0])
         ]
 
     @torch.inference_mode()
     @torch.autocast(device_type='cuda', dtype=torch.bfloat16)
     def result_from_ids(self, start_tokens: Tensor|List[int], generated_ids: Tensor,
-                        cond: Tensor, cond_latents: Tensor, only_ids: bool=False,
-                        return_decode_dict: bool=False, progress_callback=None) -> TokenRigResult:
+                        cond: Tensor, cond_latents: Tensor|None, only_ids: bool=False,
+                        return_decode_dict: bool=False, progress_callback=None, skeleton_only=False) -> TokenRigResult:
         """One sample's result from its generated tokens (the prompt not included):
         the skeleton detokenized and, unless asked not to, its skin decoded."""
         if not isinstance(start_tokens, Tensor):
@@ -547,6 +555,13 @@ class TokenRig(ModelSpec):
         res.cond = cond
         res.cond_latents = cond_latents
         if return_decode_dict:
+            return res
+        if skeleton_only:
+            ids = output_ids.detach().cpu().numpy()
+            ends = np.flatnonzero(ids == self.tokenizer.eos)
+            if not len(ends):
+                raise GenerationError("generation ended before the skeleton was complete")
+            res.detokenize_output = self.tokenizer.detokenize(ids=ids[:ends[0] + 1])
             return res
         d = decode(
             cond=cond,
@@ -563,14 +578,14 @@ class TokenRig(ModelSpec):
         return res
 
     def attach_asset(self, res: TokenRigResult, asset: Asset, sampled_vertices: np.ndarray,
-                     interpolate_skin: bool=True) -> TokenRigResult:
+                     interpolate_skin: bool=True, skeleton_only=False) -> TokenRigResult:
         """Set ``res.asset``: *asset*'s mesh with the predicted skeleton and its
         skin, interpolated onto the mesh vertices or, with
         ``interpolate_skin=False``, left at *sampled_vertices*. Raises
         :class:`GenerationError` for a rig that cannot be decoded."""
         if res.detokenize_output is None:
             raise GenerationError("generation produced an undecodable skeleton")
-        if res.skin_pred is None:
+        if res.skin_pred is None and not skeleton_only:
             where_eos = (
                 torch.where(res.output_ids == self.tokenizer.eos)[0]
                 if res.output_ids is not None else torch.empty(0)
@@ -583,7 +598,8 @@ class TokenRig(ModelSpec):
                 "generation produced incomplete skin tokens: "
                 f"expected {expected}, got {actual}"
             )
-        sampled_skin = res.skin_pred.detach().float().cpu().numpy()
+        interpolate_skin = interpolate_skin and not skeleton_only
+        sampled_skin = None if skeleton_only else res.skin_pred.detach().float().cpu().numpy()
         res.asset = Asset.from_data(
             vertices=asset.vertices.copy(),
             faces=asset.faces.copy() if asset.faces is not None else None,
@@ -595,7 +611,7 @@ class TokenRig(ModelSpec):
             cls=asset.cls,
             path=asset.path,
         )
-        if not interpolate_skin:
+        if not interpolate_skin and not skeleton_only:
             res.asset.sampled_vertices = sampled_vertices
             res.asset.sampled_vertex_groups = {'skin': sampled_skin}
         return res
@@ -691,11 +707,15 @@ class TokenRig(ModelSpec):
         make_asset: bool=False,
         progress_callback=None,
         interpolate_skin: bool=True,
+        skeleton_only: bool=False,
         **kwargs
     ) -> Dict:
         """``batch['vertices']``/``['normals']`` are ``(B, P, 3)`` (one point
         cloud per item) or ``(B, S, P, 3)`` (S clouds per item, one result
         each, see :func:`src.data.seeding.sample_point_clouds`).
+
+        With ``skeleton_only=True``, generation stops at the skeleton EOS,
+        and the optional asset has no skin.
 
         With ``make_asset``, each result's ``asset`` is the input mesh with the
         predicted skeleton and its skin interpolated onto the mesh vertices; or,
@@ -726,6 +746,7 @@ class TokenRig(ModelSpec):
                 parents=None if parents is None else parents[i],
                 num_joints=None if num_joints is None else num_joints[i],
                 progress_callback=progress_callback,
+                skeleton_only=skeleton_only,
                 **generate_kwargs,
             )
             for s, res in enumerate(gen_results):
@@ -733,7 +754,7 @@ class TokenRig(ModelSpec):
                     assert 'model_input' in batch, "need model_input to make asset (in validate/predict mode)"
                     self.attach_asset(res, batch['model_input'][i].asset,
                                       vertices[i, s].detach().float().cpu().numpy(),
-                                      interpolate_skin=interpolate_skin)
+                                      interpolate_skin=interpolate_skin, skeleton_only=skeleton_only)
                 results.append(res)
         d['results'] = results
         return d
