@@ -6,6 +6,7 @@ and settles the charges; the server never calls it."""
 import argparse
 import asyncio
 import contextlib
+import gzip
 import json
 import logging
 import re
@@ -125,6 +126,27 @@ def exchange(client, *, upload=UPLOAD, identity=None, **extra):
         message = terminal(ws)
         frame = ws.receive_bytes() if message["stage"] == "done" else None
     return message, frame
+
+
+def test_gzip_transport_only_reaches_prepare(client, pool, monkeypatch):
+    from src.server import stages
+
+    submit = pool.submit
+    monkeypatch.setitem(stages.STAGES, "prepare", lambda source, *_: (source.data, None))
+
+    async def inspect(params, upload, **kwargs):
+        if params.get("stage") == "prepare":
+            prepared = stages.run_job(params, upload, stages.Cancellation())
+            assert stages.unpack(prepared["infer"]) == UPLOAD
+        else:
+            assert "upload_encoding" not in params
+        return await submit(params, upload, **kwargs)
+
+    monkeypatch.setattr(pool, "submit", inspect)
+    done, _ = exchange(client, upload=gzip.compress(UPLOAD), upload_encoding="gzip")
+    assert done["stage"] == "done"
+    error, _ = exchange(client, upload=None, upload_encoding="zip")
+    assert "upload_encoding" in error["message"]
 
 
 def samples_of(done, frame):

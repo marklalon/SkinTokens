@@ -278,6 +278,7 @@ async def _generate(
     queue_callback=None,
     priority: int = 0,
     on_worker_start=None,
+    upload_encoding: Optional[str] = None,
 ):
     """Run one generation: ``prepare`` on a CPU worker, ``infer`` on a GPU
     worker, ``export`` on a CPU worker, each on the next free one.
@@ -331,7 +332,7 @@ async def _generate(
     state.active_jobs += 1
     try:
         prepared = await state.cpu_pool.submit(
-            {**job, "stage": "prepare", "suffix": suffix}, file_data,
+            {**job, "stage": "prepare", "suffix": suffix, "upload_encoding": upload_encoding}, file_data,
             on_start=on_start, queue_phase="prepare", **stage_options)
         del file_data
         predictions = await state.pool.submit(
@@ -535,6 +536,7 @@ async def limits(response: Response) -> dict[str, int]:
     response.headers["Cache-Control"] = "max-age=300"
     return {
         "MAX_UPLOAD_MB": MAX_UPLOAD_MB,
+        "GZIP_UPLOAD_MIN_BYTES": 64 * 1024,
         "INPUT_MAX_NODES": geometry.max_nodes,
         "INPUT_MAX_VERTICES": geometry.max_vertices,
         "INPUT_MAX_FACES": geometry.max_faces,
@@ -693,7 +695,10 @@ class _RequestRecord:
         files: dict[str, bytes] = {}
         if self.upload is not None:
             suffix = Path(str(self.filename or "")).suffix.lower()
-            files["input" + (suffix if suffix in SUPPORTED_EXT else ".bin")] = self.upload
+            name = "input" + (suffix if suffix in SUPPORTED_EXT else ".bin")
+            if (self.params or {}).get("upload_encoding") == "gzip":
+                name += ".gz"
+            files[name] = self.upload
         if self.raw_header is not None:
             files["params.json" if self.header_valid else "params.txt"] = self.raw_header.encode("utf-8")
         body = self.traceback or self.error or ""
@@ -772,6 +777,9 @@ class _RequestRecord:
 async def ws_generate(ws: WebSocket):
     """
     WebSocket protocol:
+    With upload_encoding="gzip" send one gzip member. Both the wire and
+    decoded file must fit MAX_UPLOAD_MB. Decompression runs on the CPU pool.
+
       client -> {"filename": "model.glb", "output": "rig"|"glb", ...params}
       client -> <binary: file data>
       client -> {"type": "cancel"}
@@ -866,8 +874,14 @@ async def ws_generate(ws: WebSocket):
         # Unknown fields (e.g. the sampling knobs older clients still send) are
         # ignored. A request without a seed gets one here, so it can be reported
         # with the result and the run reproduced.
+        upload_encoding = req.get("upload_encoding")
+        if upload_encoding not in (None, "gzip"):
+            await reject('upload_encoding must be "gzip" or omitted')
+            return
         params = _request_params(req).with_seed()
         record.params = params.model_dump()
+        if upload_encoding:
+            record.params["upload_encoding"] = upload_encoding
         if params.output not in config.OUTPUT_FORMATS:
             await reject(_unsupported_output_message(params.output))
             return
@@ -962,7 +976,7 @@ async def ws_generate(ws: WebSocket):
             file_data, filename, params, request_id, send_progress,
             cancellation=cancellation, queue_callback=send_queue,
             priority=record.priority,
-            on_worker_start=record.worker_started_now,
+            on_worker_start=record.worker_started_now, upload_encoding=upload_encoding,
         ))
         del file_data
         receiver_task = asyncio.create_task(

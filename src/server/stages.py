@@ -24,10 +24,11 @@ import io
 import logging
 import pickle
 import time
+import zlib
 from pathlib import Path
 from typing import Any, Optional
 
-from src.errors import GenerationError
+from src.errors import GenerationError, InputError
 from src.server import config
 from src.server.config import GenParams
 from src.server.worker import Cancellation, ServiceSpec
@@ -394,6 +395,20 @@ def load(options: Optional[dict] = None) -> dict:
     return {"stages": sorted(STAGES), "output_formats": [*config.OUTPUT_FORMATS, "skeleton"]}
 
 
+def _decode_gzip(data: bytes) -> bytes:
+    """Limit expansion during inflate and require one complete, CRC-checked member."""
+    decoder = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
+    try:
+        raw = decoder.decompress(data, config.MAX_UPLOAD_BYTES + 1)
+    except zlib.error:
+        raise InputError("Invalid gzip upload") from None
+    if len(raw) > config.MAX_UPLOAD_BYTES:
+        raise InputError("Decompressed upload exceeds the file size limit")
+    if not decoder.eof or decoder.unused_data:
+        raise InputError("Expected one complete gzip upload")
+    return raw
+
+
 def run_job(params: dict, payload: Any, cancellation: Cancellation, progress=None):
     """One CPU stage of a request (a CPU worker's ``run``).
 
@@ -410,6 +425,7 @@ def run_job(params: dict, payload: Any, cancellation: Cancellation, progress=Non
     stage = params.pop("stage")
     request_id = params.pop("request_id", "-")
     suffix = params.pop("suffix", None)
+    upload_encoding = params.pop("upload_encoding", None)
     gen = GenParams(**params)
     if gen.seed is None:
         raise ValueError("the gateway sends every stage a seed")
@@ -418,6 +434,8 @@ def run_job(params: dict, payload: Any, cancellation: Cancellation, progress=Non
     if stage == "prepare":
         # Parsed straight from memory. The client's filename is used for
         # nothing: only its (validated) suffix, which tells GLB from glTF.
+        if upload_encoding == "gzip":
+            payload = _decode_gzip(payload)
         source = Upload(payload, f"input{suffix}")
         del payload
         infer_input, context = STAGES["prepare"](source, gen, request_id, cancellation,

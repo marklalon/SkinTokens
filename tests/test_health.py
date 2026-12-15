@@ -70,6 +70,7 @@ def test_limits_reports_effective_configuration_without_workers(monkeypatch):
     assert response.headers["cache-control"] == "max-age=300"
     assert response.json() == {
         "MAX_UPLOAD_MB": 32,
+        "GZIP_UPLOAD_MIN_BYTES": 65536,
         **geometry,
         "MAX_NUM_SAMPLES": serve.config.MAX_NUM_SAMPLES,
         "HEADER_TIMEOUT_SEC": serve.config.HEADER_TIMEOUT_SEC,

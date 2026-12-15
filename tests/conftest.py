@@ -46,6 +46,8 @@ def _fresh_user_limits():
 
 @pytest.fixture(autouse=True)
 def fresh_state():
+    # A previous TestClient lifespan may have required a signed relay connection.
+    serve.state.relay = None
     serve.state.pool = None
     serve.state.cpu_pool = None
     serve.state.active_jobs = 0
