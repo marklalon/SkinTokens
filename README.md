@@ -110,7 +110,23 @@ The upstream [Hugging Face Space](https://huggingface.co/spaces/VAST-AI/SkinToke
 > and ranks all valid candidates, computes bone heat weights for the selected
 > skeleton and checks deformation.
 > Use `--skeleton-only` to skip skinning and receive JSON. The offline
-> `demo.py` still supports model-generated skin weights.
+> `demo.py` uses model-generated weights unless it rebuilds a leg or wing
+> hierarchy. In that case it recomputes weights with the server's CPU binder.
+
+When separate, paired mesh components provide reliable cross sections, the
+repair stage checks thin legs and independent wing panels individually.
+It retains supported forks and fits new joints to the length and bends of
+missing or damaged paths. On a verified bilateral mesh it can also graft
+missing branches from a supported wing fork. The repair log identifies
+these edits as `complete_legs`, `complete_panels` and `mirror_fan`. Fused wings
+with no predicted fork on either side still depend on the model.
+
+Pass `--species "Winged, Fluttering"` to either Python CLI or send
+`"species": "Winged,Fluttering"` in the WebSocket header for the MotionBackend
+fluttering layout. Each recognized wing has at most a root and one terminal
+child. Independent panels get separate roots. The same limit applies to
+decoded wings without panel guides (`limit_fluttering`). Other species and
+requests without species retain the general branching rules.
 
 ```sh
 python serve.py
@@ -292,6 +308,7 @@ WebSocket API take those and `output`, the result format:
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `--skeleton-only` (WebSocket `skeleton_only`) | false | Export JSON and skip skinning. Online GPU decoding always stops at the skeleton EOS. |
+| `--species` (WebSocket `species`) | unset | Comma-separated body plan and variant. Only `Winged, Fluttering` limits wings to two joints. |
 | `--num-samples` (WebSocket `num_samples`) | 1 | The server accepts only 1 for compatibility. The offline demo can still generate multiple samples. |
 | `--seed` (WebSocket: `seed`) | random | Seed for point sampling, in `[0, 2**63)`. Without it a random seed is printed by the CLI/client and returned in every server `done` message. Exact rig reproducibility also depends on deterministic kernels, the execution path and batching, as described above. |
 | `--output-format` (WebSocket: `output`) | `rig` | What the server sends: `rig`, a rig payload that the client turns into the uploaded file with the skeleton and skin added (see [Server Results: Rig Payloads](#server-results-rig-payloads)); or `glb`, the server's skinned-mesh-only GLB, served only with `SKINTOKENS_ENABLE_GLB_OUTPUT=1`. |

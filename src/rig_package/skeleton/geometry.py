@@ -18,6 +18,15 @@ def unit(v):
     return v / np.maximum(norm(v)[..., None], 1e-12)
 
 
+def distinct_tips(points):
+    """Group nearby terminals in normalized coordinates, outermost first."""
+    keep = []
+    for i in np.argsort(-abs(points[:, 0])):
+        if not keep or norm(points[i] - points[keep]).min() > .0375:
+            keep.append(i)
+    return points[keep]
+
+
 def nearest_bones(points, joints, parents, check=None):
     """Exact point-to-segment distances. Bound scratch space for long decodes."""
     start = parents[1:]
@@ -64,7 +73,9 @@ def _sample(vertices, faces, probes):
 
 
 class Surface:
-    def __init__(self, mesh):
+    def __init__(self, mesh, *, species=None):
+        tags = {tag.strip().casefold() for tag in (species or "").split(",")}
+        self.fluttering = tags == {"winged", "fluttering"}
         vertices = np.ascontiguousarray(mesh.vertices, np.float32)
         faces = np.ascontiguousarray(mesh.faces, np.int32)
         extent = np.ptp(vertices, axis=0)
@@ -77,7 +88,7 @@ class Surface:
         self.faces = faces
         self.scene = None
         probes = area_probes(vertices, faces)
-        self.appendages, _ = detect(vertices, faces, probes)
+        self.appendages, _ = detect(vertices, faces, probes, trace=True)
         if probes is None:
             self.points = vertices[:4096]
             self.radius = np.full(len(self.points), self.scale * 0.04)

@@ -82,7 +82,9 @@ def test_point_clouds_reproduce_per_seed_and_differ_per_sample():
 
 
 def test_gen_params_fields_and_defaults():
-    assert set(GenParams.model_fields) == {"num_samples", "seed", "output", "skeleton_only"}
+    assert set(GenParams.model_fields) == {"num_samples", "seed", "output", "skeleton_only", "species"}
+    assert GenParams().species is None
+    assert GenParams(species="Winged, Fluttering").with_seed().species == "Winged, Fluttering"
     assert not GenParams().skeleton_only
     assert GenParams().output == "rig"  # the server's compact result by default
     assert GenParams(seed=9).with_seed().seed == 9

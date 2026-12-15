@@ -89,13 +89,13 @@ class Prediction:
     quality: dict | None = None
 
 
-def _predictions(candidates, mesh, cancellation, request_id):
+def _predictions(candidates, mesh, cancellation, request_id, species=None):
     """Compare repaired candidates, retaining the same-batch export fallbacks."""
     from src.rig_package.skeleton.scoring import rank, score_appendages
     from src.rig_package.skeleton.repair import repair
 
     check = cancellation.raise_if_cancelled
-    surface, ranked, excluded = rank(mesh, candidates, check)
+    surface, ranked, excluded = rank(mesh, candidates, check, species=species)
     # Keep a fixed set of reference peers for every repair. Only the final
     # ranking depends on the repaired candidates and appendage evidence.
     repaired = [repair(surface, original, ranked, check) for original in ranked]
@@ -111,8 +111,8 @@ def _predictions(candidates, mesh, cancellation, request_id):
         yield Prediction(result.asset, index=result.index, quality=quality), surface
 
 
-def select_candidate(candidates: list[Candidate], mesh) -> Prediction:
-    prediction, _ = next(_predictions(candidates, mesh, Cancellation(), "-"))
+def select_candidate(candidates: list[Candidate], mesh, *, species=None) -> Prediction:
+    prediction, _ = next(_predictions(candidates, mesh, Cancellation(), "-", species))
     return prediction
 
 
@@ -380,7 +380,7 @@ def run_job(params: dict, payload: Any, cancellation: Cancellation, progress=Non
         scene, mesh, body, static = unpack(context)
         cancellation.raise_if_cancelled()
         reporter.report(85, "scoring skeletons")
-        for prediction, surface in _predictions(unpack(preds_data), mesh, cancellation, request_id):
+        for prediction, surface in _predictions(unpack(preds_data), mesh, cancellation, request_id, gen.species):
             try:
                 if static is not None:
                     prediction.quality["static_vertices"] = int(static.sum())

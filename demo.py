@@ -87,7 +87,7 @@ from src.server.spec import get_model
 from src.paths import EXPERIMENTS_DIR
 from src.rig_package.parser.glb import load_scene, skeleton_json, transfer_rigging
 from src.rig_package.skeleton.geometry import Surface
-from src.rig_package.skeleton.repair import split_mirrored_links
+from src.rig_package.skeleton.repair import complete_prediction, split_mirrored_links
 from src.model import decode_attention
 from src.model.grammar import enable_cuda_deferred_stop
 from src.server import config as server_config
@@ -187,6 +187,7 @@ def run_rig(
     num_samples: int = 1,
     auto_ground: bool = True,
     skeleton_only: bool = False,
+    species: Optional[str] = None,
 ):
     """Rig each file with greedy decoding: ``num_samples`` rigs per file, each
     from its own point sampling of the mesh, all reproducible from ``seed``."""
@@ -289,7 +290,7 @@ def run_rig(
         inference_elapsed = time.perf_counter() - inference_started_at
         print(f"[PROFILE] Inference for {filepaths[i].name}: {inference_elapsed:.3f}s")
 
-        surface = Surface(asset)
+        surface = Surface(asset, species=species)
         for sample_idx, pred in enumerate(preds):
             asset = pred.asset
             assert asset is not None
@@ -297,6 +298,8 @@ def run_rig(
             if collapsed_joints:
                 print(f"[postprocess] Collapsed near-parent joints: {', '.join(collapsed_joints)}")
             repairs = split_mirrored_links(asset, surface)
+            asset, additions = complete_prediction(asset, surface)
+            repairs.extend(additions)
             if repairs:
                 print(f"[postprocess] {', '.join(repairs)}")
 
@@ -308,8 +311,14 @@ def run_rig(
                     out_path = out_path.with_suffix(".json")
                     out_path.write_bytes(skeleton_json(asset, load_scene(asset.path), auto_ground))
                 else:
+                    skin = None
+                    if additions:
+                        # The original model weights refer to the old hierarchy.
+                        from src.rig_package.skinning import bind
+                        skin, _ = bind(asset, surface, None, lambda: None)
                     transfer_rigging(
                         source_asset=asset,
+                        skin=skin,
                         target_path=asset.path,
                         export_path=str(out_path),
                         group_per_vertex=4,
@@ -355,6 +364,7 @@ def run_cli(args):
         num_samples=args.num_samples,
         auto_ground=args.auto_ground,
         skeleton_only=args.skeleton_only,
+        species=args.species,
     )
 
 
@@ -370,6 +380,7 @@ if __name__ == "__main__":
                              "the same outputs (default: random, printed)")
 
     parser.add_argument("--skeleton-only", action="store_true", help="Skip skin inference and export joint hierarchy to JSON")
+    parser.add_argument("--species", help='Body plan and variant, e.g. "Winged, Fluttering"')
     parser.add_argument("--auto-ground", action=argparse.BooleanOptionalAction, default=True,
                         help="Move the rigged model so its bottom sits on Z=0 "
                              "(default: on; --no-auto-ground keeps it in place)")

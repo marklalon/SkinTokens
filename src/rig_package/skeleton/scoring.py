@@ -9,7 +9,7 @@ from scipy.spatial.distance import cdist
 from src.errors import GenerationError
 from ..info.asset import Asset
 from . import validate
-from .geometry import Surface, nearest_bones, norm, unit
+from .geometry import Surface, distinct_tips, nearest_bones, norm, unit
 
 
 WEIGHTS = dict(coverage=30, volume=20, topology=20, chain=15, symmetry=10, consensus=5)
@@ -48,19 +48,15 @@ def _chain_fit(parents, lengths, directions, degrees, eps):
     return float(1 - np.mean(.45 * jump + .55 * turn))
 
 
-def _wing_fit(points, tree):
+def _wing_fit(points, tree, *, fluttering=False):
     """Reward separated, mirrored terminals supported by the lateral sheets."""
     near_sheet = tree.query(points)[0] < .045
     sides = []
     for sign in (-1, 1):
         tips = points[near_sheet & (sign * points[:, 0] > .175)]
-        distinct = []
-        for tip in tips[np.argsort(-abs(tips[:, 0]))]:
-            if not distinct or norm(tip - distinct).min() > .0375:
-                distinct.append(tip)
-        if not distinct:
+        if not len(tips):
             return 0.
-        sides.append(np.array(distinct))
+        sides.append(distinct_tips(tips))
     left, right = sides
     distances = cdist(left * [-1, 1, 1], right)
     rows, cols = linear_sum_assignment(np.minimum(distances, .04))
@@ -68,7 +64,20 @@ def _wing_fit(points, tree):
     # Use intersection over union so a complete pair of fans beats a fan
     # with extra branches on one side. Cap the reward for adding more pairs.
     balance = matched / (len(left) + len(right) - matched)
-    return min(matched / 3, 1.) * balance
+    return min(matched / (1 if fluttering else 3), 1.) * balance
+
+
+def _tip_fit(targets, ends, scale):
+    dist = cdist(targets, ends) / scale
+    rows, cols = linear_sum_assignment(np.minimum(dist, .04))
+    return float(np.sum(dist[rows, cols] < .04) / len(targets))
+
+
+def _path_fit(paths, asset, tolerance):
+    """Short or crossed chains can pass the tip test but miss a bend."""
+    distances, _ = nearest_bones(np.vstack(paths), asset.joints, asset.parents)
+    worst = distances.reshape(len(paths), -1).max(1)
+    return float(np.clip(2 - worst / tolerance, 0, 1).mean())
 
 
 def score_appendages(surface, results):
@@ -83,18 +92,35 @@ def score_appendages(surface, results):
         ends = asset.joints[leaf]
         total, weight = result.score, 100
         if features.wing_fraction:
-            fit = _wing_fit((ends - surface.center) / surface.scale, tree)
+            if features.panels:
+                targets = np.stack(features.panels)[:, -1]
+                fit = _tip_fit(targets, ends, surface.scale)
+                paths = features.panels
+                if surface.fluttering:
+                    paths = [np.linspace(p[0], p[-1], len(p)) for p in paths]
+                fit *= _path_fit(paths, asset, .02 * surface.scale)
+                # A second, floating chain below a membrane is not an
+                # extra supported rib, even when all four tips are present.
+                normalized = (ends - surface.center) / surface.scale
+                outer = normalized[abs(normalized[:, 0]) > .175]
+                floating = np.sum(tree.query(outer)[0] > .045)
+                fit *= len(paths) / (len(paths) + floating)
+            else:
+                fit = _wing_fit((ends - surface.center) / surface.scale, tree,
+                                fluttering=surface.fluttering)
             result.parts["wings"] = fit
             total += 18 * fit
             weight += 18
-            if fit == 0:
+            if fit == 0 or (features.panels and fit < 1):
                 result.warnings.append("incomplete_wing_coverage")
         if features.tips is not None:
             # One nearby leaf cannot account for multiple adjacent feet.
-            dist = cdist(features.tips, ends) / surface.scale
-            rows, cols = linear_sum_assignment(np.minimum(dist, .04))
-            fit = float(np.sum(dist[rows, cols] < .04) / len(features.tips))
+            fit = _tip_fit(features.tips, ends, surface.scale)
             result.parts["legs"] = fit
+            if features.legs:
+                trace = _path_fit(features.legs, asset, .005 * surface.scale)
+                result.parts["leg_paths"] = trace
+                fit *= .5 + .5 * trace
             total += 15 * fit
             weight += 15
             if fit < 1:
@@ -216,7 +242,7 @@ def finalize(surface, result, candidates):
     return result
 
 
-def rank(mesh, candidates, check):
+def rank(mesh, candidates, check, *, species=None):
     """Return the full ranking and exclusions, without cloning mesh buffers."""
     surface = None
     valid, excluded = [], {}
@@ -229,7 +255,7 @@ def rank(mesh, candidates, check):
             joints, parents = np.asarray(row.joints), np.asarray(row.parents)
             validate(joints, parents, row.joint_names)
             if surface is None:
-                surface = Surface(mesh)
+                surface = Surface(mesh, species=species)
                 check()
             asset = Asset.from_data(vertices=mesh.vertices, faces=mesh.faces,
                                     cls=mesh.cls, path=mesh.path, joints=joints,

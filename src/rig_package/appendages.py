@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
@@ -39,11 +40,86 @@ def _wing_fraction(points):
     return (len(left) + len(right)) / len(points)
 
 
-def _thin_legs(vertices, faces, area, center, scale):
+def _sections(triangles, root, tip, wing):
+    """Trace section midpoints without assuming evenly tessellated limbs."""
+    axis = tip - root
+    length = np.linalg.norm(axis)
+    if length <= 0 or len(triangles) > 25_000:
+        return None
+    edges = triangles[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2, 3)
+    heights = (edges - root) @ (axis / length)
+    points = []
+    for h in np.linspace(.025, .94 if wing else .98, 17) * length:
+        mask = (heights[:, 0] < h) != (heights[:, 1] < h)
+        if mask.sum() < 2:
+            return None
+        a, b = edges[mask].transpose(1, 0, 2)
+        u, v = heights[mask].T
+        section = a + ((h - u) / (v - u))[:, None] * (b - a)
+        span = np.ptp(section, axis=0)
+        if np.linalg.norm(span) > (.85 if wing else .22) * length:
+            return None
+        points.append(section.min(0) + .5 * span)
+    points = np.asarray(points)
+    if np.linalg.norm(np.diff(points, axis=0), axis=1).max() > .2 * length:
+        return None
+    return points
+
+
+def _paired(paths, center, scale):
+    """Require distinct tips and corresponding paths on opposite sides."""
+    if len(paths) < 4 or len(paths) % 2:
+        return False
+    paths = (np.stack(paths) - center) / scale
+    left = paths[paths[:, -1, 0] < 0]
+    right = paths[paths[:, -1, 0] > 0]
+    if len(left) != len(right) or len(left) * 2 != len(paths):
+        return False
+    if cKDTree(paths[:, -1]).query_pairs(.025):
+        return False
+    diff = left[:, None] * [-1, 1, 1] - right
+    cost = np.linalg.norm(diff, axis=-1).max(axis=-1)
+    return cost[linear_sum_assignment(cost)].max() < .025
+
+
+def _panel_paths(xyz, labels, indices, parts, areas, center, scale):
+    """Separate broad wing panels, coalescing double-sided copies."""
+    candidates = np.flatnonzero(areas > .035 * areas.sum())
+    if not 4 <= len(candidates) <= 16:
+        return (), []
+    paths, ids = [], []
+    for i in candidates:
+        points = xyz[labels == i]
+        x = points[:, 0] - center[0]
+        if x.min() * x.max() < 0 or abs(x).max() < .2 * scale or abs(x).min() > .05 * scale:
+            continue
+        root = points[abs(x) <= abs(x).min() + .01 * scale].mean(0)
+        radius = np.linalg.norm(points - root, axis=1)
+        tip = points[radius > .97 * radius.max()].mean(0)
+        path = _sections(xyz[indices[parts == i]], root, tip, wing=True)
+        if path is None:
+            return (), []
+        ids.append(i)
+        if not any(np.linalg.norm(path - other, axis=1).max() < .01 * scale for other in paths):
+            paths.append(path)
+    return (tuple(paths), ids) if _paired(paths, center, scale) else ((), [])
+
+
+@dataclass(frozen=True)
+class Appendages:
+    wing_fraction: float = 0.
+    tips: np.ndarray | None = None
+    legs: tuple = ()
+    panels: tuple = ()
+    leg_probes: np.ndarray | None = None
+    panel_probes: np.ndarray | None = None
+
+
+def _thin_legs(vertices, faces, area, center, scale, wings, probe_ids):
     """Find groups of long, low-area components extending down on both sides."""
     # Bound the extra weld and connectivity buffers on large uploads.
     if len(vertices) > 250_000 or len(faces) > 500_000:
-        return None, None
+        return Appendages(wings), None
     # Weld UV seams only for connectivity. Keep original triangle IDs and normals.
     xyz, index = np.unique(vertices, axis=0, return_inverse=True)
     indices = index.ravel()[faces]
@@ -52,7 +128,7 @@ def _thin_legs(vertices, faces, area, center, scale):
                        shape=(len(xyz), len(xyz)))
     count, labels = connected_components(graph, directed=False)
     if count < 4:
-        return None, None
+        return Appendages(wings), None
     parts = labels[indices[:, 0]]
     areas = np.bincount(parts, weights=area, minlength=count) * .5
     lo = np.full((count, 3), np.inf)
@@ -64,33 +140,38 @@ def _thin_legs(vertices, faces, area, center, scale):
            & (lengths > .08 * scale) & (hi[:, 2] - lo[:, 2] > .55 * lengths)
            & (lo[:, 2] < center[2] - .1 * scale))
     if not 4 <= use.sum() <= 16 or areas[use].sum() > .08 * areas.sum():
-        return None, None
-    tips = []
+        return Appendages(wings), None
+    tips, paths = [], []
     for i in np.flatnonzero(use):
-        end = xyz[(labels == i) & (xyz[:, 2] < lo[i, 2] + .06 * lengths[i])]
+        points = xyz[labels == i]
+        end = points[points[:, 2] < lo[i, 2] + .06 * lengths[i]]
         tips.append(end.mean(0))
+        if probe_ids is not None:
+            root = points[points[:, 2] > hi[i, 2] - .04 * lengths[i]].mean(0)
+            path = _sections(xyz[indices[parts == i]], root, tips[-1], wing=False)
+            if path is not None:
+                paths.append(path)
     tips = np.array(tips)
     if min(np.sum(tips[:, 0] < center[0]), np.sum(tips[:, 0] > center[0])) < 2:
-        return None, None
-    return use[parts], tips
+        return Appendages(wings), None
+    if len(paths) != len(tips) or not _paired(paths, center, scale):
+        return Appendages(wings, tips), use[parts]
+    panels, ids = (), []
+    if wings:
+        panels, ids = _panel_paths(xyz, labels, indices, parts, areas, center, scale)
+    owners = parts[probe_ids]
+    return Appendages(wings, tips, tuple(paths), panels, use[owners], np.isin(owners, ids)), use[parts]
 
 
-@dataclass(frozen=True)
-class Appendages:
-    wing_fraction: float = 0.
-    tips: np.ndarray | None = None
-
-
-def detect(vertices, faces, probes):
+def detect(vertices, faces, probes, *, trace=False):
     """Return compact scoring evidence and a temporary sampling mask."""
     if probes is None:
         return Appendages(), None
     center = (vertices.max(0) + vertices.min(0)) / 2
     scale = float(np.ptp(vertices, axis=0).max())
-    points, _, area = probes
+    points, ids, area = probes
     wings = _wing_fraction((points - center) / scale)
-    legs, tips = _thin_legs(vertices, faces, area, center, scale)
-    return Appendages(wings, tips), legs
+    return _thin_legs(vertices, faces, area, center, scale, wings, ids if trace else None)
 
 
 def sampling_regions(vertices, faces):

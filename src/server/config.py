@@ -165,6 +165,7 @@ class GenParams(BaseModel):
     num_samples: int = Field(default=1, ge=1, le=MAX_NUM_SAMPLES)
     seed: int | None = Field(default=None, ge=0, le=MAX_SEED)
     skeleton_only: bool = False
+    species: str | None = Field(default=None, max_length=128)
     output: Literal["rig", "glb"] = "rig"
 
     def with_seed(self) -> "GenParams":

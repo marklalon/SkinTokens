@@ -6,6 +6,7 @@ import numpy as np
 from scipy.spatial.distance import cdist
 
 from src.errors import GenerationError
+from .completion import complete_legs, complete_panels, limit_fluttering, mirror_fan
 from .geometry import norm, unit
 from .scoring import evaluate, finalize
 
@@ -198,9 +199,54 @@ def _improves(old, new, scale):
     return volume is None or new.parts["volume"] >= volume - .005
 
 
-def repair(surface, current, ranked, check):
+def _accept_completion(edit, surface, old, new):
+    if edit is limit_fluttering:
+        return True
+    if new.short > old.short or new.redundant > old.redundant:
+        return False
+    if edit is mirror_fan:
+        outer = abs(surface.points[:, 0] - surface.center[0]) > .115 * surface.scale
+        limit = np.where(outer, .035, .003) * surface.scale
+        return (new.parts["coverage"] >= old.parts["coverage"]
+                and np.all(new.distances - old.distances < limit))
+    # A centerline can move away from one edge of a broad panel. Check
+    # global coverage and protect other components beyond the attachment.
+    features = surface.appendages
+    if edit is complete_legs:
+        paths, mask = features.legs, features.leg_probes
+    else:
+        paths, mask = features.panels, features.panel_probes
+    # A distant leg may be the closest segment to an unsupported wing.
+    # Protect actual local support more strictly than those remote points.
+    supported = old.distances <= np.maximum(surface.radius, .045 * surface.scale)
+    limit = np.where(supported, .003, .015) * surface.scale
+    worse = (~mask) & (new.distances - old.distances > limit)
+    if worse.any():
+        gaps = cdist(surface.points[worse], np.stack(paths)[:, 0])
+        if gaps.min(1).max() > .065 * surface.scale:
+            return False
+    # A two-joint chord cannot follow a curved membrane's centerline.
+    if edit is complete_panels and surface.fluttering:
+        return True
+    return new.parts["coverage"] >= old.parts["coverage"] - .003
+
+
+def _completions(surface):
+    if surface.appendages.legs:
+        yield complete_legs
+    if surface.appendages.panels:
+        yield complete_panels
+    elif not surface.fluttering and surface.appendages.wing_fraction and surface.axis == 0:
+        yield mirror_fan
+    if surface.fluttering:
+        yield limit_fluttering
+
+
+def repair(surface, current, ranked, check, *, completion_only=False):
     applied = []
-    for edit in _EDITS:
+    completions = tuple(_completions(surface))
+    edits_to_try = completions if completion_only else (*_EDITS, *completions)
+    for edit in edits_to_try:
         check()
         source = current.asset
         # Only the small skeleton buffers are mutable. Mesh data stays shared.
@@ -226,7 +272,21 @@ def repair(surface, current, ranked, check):
         finalize(surface, result, ranked)
         # A false cross-link can improve the distance score by spanning empty
         # space. A verified mirror fork takes precedence over that score.
-        if structural or _improves(current, result, surface.scale):
+        if edit in completions:
+            accept = _accept_completion(edit, surface, current, result)
+        else:
+            accept = structural or _improves(current, result, surface.scale)
+        if accept:
             current = result
             applied.extend(changes)
     return current, applied
+
+
+def complete_prediction(asset, surface):
+    """Offline single-sample path. Discard stale weights only on a real edit."""
+    if not any(_completions(surface)):
+        return asset, []
+    bare = replace(asset, skin=None, sampled_vertex_groups=None)
+    current = evaluate(surface, 0, bare)
+    result, edits = repair(surface, current, [], lambda: None, completion_only=True)
+    return (result.asset if edits else asset), edits

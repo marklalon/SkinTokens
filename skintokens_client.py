@@ -243,6 +243,8 @@ async def _run(args) -> None:
         payload["num_samples"] = args.num_samples
     if skeleton_only:
         payload["skeleton_only"] = True
+    if getattr(args, "species", None):
+        payload["species"] = args.species
     if token := getattr(args, "access_token", None):
         payload["auth"] = {"access_token": token}
     # Parsed before connecting, so an input that cannot be rigged fails early.
@@ -357,6 +359,7 @@ def main() -> None:
                         help="Seed for point sampling (default: random, printed after the run)")
 
     parser.add_argument("--skeleton-only", action="store_true", help="Request joint hierarchy JSON in input coordinates")
+    parser.add_argument("--species", help='Body plan and variant, e.g. "Winged, Fluttering"')
     parser.add_argument("--output-format", choices=("rig", "glb"), default="rig",
                         help="What the server sends: 'rig' (default), the skeleton and skin, "
                              "added here to the input file (materials and textures kept); "
