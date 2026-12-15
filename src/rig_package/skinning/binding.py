@@ -1,6 +1,7 @@
 """Bone heat sources and transfer to detached or unreferenced geometry."""
 import numpy as np
 from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from ..skin_interp import select_top_k
@@ -343,10 +344,13 @@ def _bind_card_tips(skin, points, joints, parents, labels, owners, tips, check):
         skin.weights[r] = top / top.sum(1)[:, None]
 
 
-def _heat(mesh, distance, scale):
-    mass = np.bincount(mesh.faces.ravel(), weights=mesh.area.repeat(3) / 3,
+def _vertex_area(mesh):
+    return np.bincount(mesh.faces.ravel(), weights=mesh.area.repeat(3) / 3,
                        minlength=len(mesh.vertices))
-    return np.minimum(50., 4 * mass / (distance**2 + (scale * 1e-5)**2))
+
+
+def _heat(mesh, distance, scale):
+    return np.minimum(50., 4 * _vertex_area(mesh) / (distance**2 + (scale * 1e-5)**2))
 
 
 def _segments(joints, parents, scale):
@@ -526,6 +530,16 @@ def _sheet_attachment(mesh, components, owners, rows, roots, parents, local, sca
     return body[match & components.attachment[nearest]]
 
 
+def _terminal_chains(parents, degree):
+    # Index unbranched chains by the first joint after a fork.
+    chain = np.arange(len(parents))
+    for j, parent in enumerate(parents[1:], 1):
+        if degree[parent] == 1:
+            chain[j] = chain[parent]
+    terminal = ~np.isin(chain, chain[degree > 1])
+    return chain, terminal
+
+
 def recover_sources(mesh, components, owners, heat, distance, parents, scale):
     """Restore local constraints where layers hide an entire terminal chain."""
     labels, size = components.labels, components.size
@@ -533,12 +547,7 @@ def recover_sources(mesh, components, owners, heat, distance, parents, scale):
         return
     body = labels == components.area.argmax()
     degree = np.bincount(parents[1:], minlength=len(parents))
-    # Index unbranched chains by the first joint after a fork.
-    chain = np.arange(len(parents))
-    for j, parent in enumerate(parents[1:], 1):
-        if degree[parent] == 1:
-            chain[j] = chain[parent]
-    terminal = ~np.isin(chain, chain[degree > 1])
+    chain, terminal = _terminal_chains(parents, degree)
     near = distance < .055 * scale
     local = body & near
     total = np.bincount(owners[local], minlength=len(parents))
@@ -648,6 +657,78 @@ def _smooth_cards(skin, faces, gaps, scale, check):
         skin.weights[nodes[block]] = w / w.sum(1)[:, None]
 
 
+def _nearby_parts(points, parts, count, scale, check):
+    """Group touching pieces for voting only. Never weld their diffusion graphs."""
+    if len(parts) < 2 or parts.min() == parts.max():
+        return parts
+    tree = cKDTree(points)
+    target = parts.copy()
+    for start in range(0, len(points), 16384):
+        check()
+        block = slice(start, start + 16384)
+        # Bound both the search and the number of edges on dense layers.
+        gap, idx = tree.query(points[block], k=min(4, len(points)))
+        other = parts[idx]
+        contact = (other != parts[block, None]) & (gap < .015 * scale)
+        rows = np.flatnonzero(contact.any(1))
+        target[start + rows] = other[rows, contact[rows].argmax(1)]
+    cross = target != parts
+    graph = csr_matrix((np.ones(cross.sum(), bool), (parts[cross], target[cross])),
+                       shape=(count, count))
+    _, groups = connected_components(graph, directed=False)
+    return groups[parts]
+
+
+def _resolve_fork_ties(mesh, skin, missing, components, owners, distance, scale, check, asset, heat):
+    """Keep ambiguous nearest-segment fallbacks on a locally supported limb."""
+    labels, size = components.labels, components.size
+    parents = asset.parents
+    degree = np.bincount(parents[1:], minlength=len(parents))
+    forks = degree > 1
+    if not forks.any():
+        return
+    # Only fully unheated pieces far from the skeleton lack reliable local
+    # constraints. A failed solve, a seam or an unused vertex is not evidence.
+    detached = np.bincount(labels[missing & (heat == 0)], minlength=len(size)) == size
+    detached &= components.area > 0
+    rows = np.flatnonzero(detached[labels] & (distance > .08 * scale))
+    if not forks[owners[rows]].any():
+        return
+    chain, terminal = _terminal_chains(parents, degree)
+    if not terminal[owners[rows]].any():
+        return
+    parts = labels[rows]
+    group = _nearby_parts(mesh.vertices[rows], parts, len(size), scale, check)
+    # Count surface area, not vertices. Multiple segments of the same
+    # unbranched limb vote together, including its outward leaf extension.
+    mass = _vertex_area(mesh)[rows]
+    votes = csr_matrix((mass, (group, chain[owners[rows]])), shape=(len(size), len(parents))).tocoo()
+    area = np.bincount(group, weights=mass)
+    supported = terminal[votes.col] & (votes.data >= .7 * area[votes.row])
+    winner = np.full(len(size), -1, np.int32)
+    winner[votes.row[supported]] = votes.col[supported]
+    candidates = (winner[group] >= 0) & forks[owners[rows]]
+    rows = rows[candidates]
+    roots = winner[group[candidates]]
+    for root in np.unique(roots):
+        check()
+        # Only displace an ancestor fork, never a competing limb. Recompute
+        # exact segment distances without the connector owned by the fork.
+        ancestors = np.zeros(len(parents), bool)
+        parent = parents[root]
+        while parent >= 0:
+            ancestors[parent] = True
+            parent = parents[parent]
+        target = rows[(roots == root) & ancestors[owners[rows]]]
+        ids = np.flatnonzero(chain == root)
+        if not len(target) or len(ids) < 2:
+            continue
+        heads, links = _segments(asset.joints[ids].astype(float), np.arange(len(ids)) - 1, scale)
+        gap, ends = nearest_bones(mesh.vertices[target], heads, links, check)
+        tied = gap <= 1.05 * distance[target]
+        skin.ids[target[tied], 0] = ids[links[ends[tied]]]
+
+
 def transfer(mesh, skin, missing, components, owners, distance, scale, check, asset=None, heat=None):
     """Attach nearby sheets and fill missing rows. Return whether weights changed."""
     labels, parts, size = components.labels, components.parts, components.size
@@ -659,6 +740,9 @@ def transfer(mesh, skin, missing, components, owners, distance, scale, check, as
     skin.ids[missing] = 0
     skin.ids[missing, 0] = owners[missing]
     skin.weights[missing] = (1, 0, 0, 0)
+    # Refine the fallback first so a valid projection below always wins.
+    if asset is not None and heat is not None and missing.any():
+        _resolve_fork_ties(mesh, skin, missing, components, owners, distance, scale, check, asset, heat)
     # A self-supported sheet is never a donor. Only its attachment can
     # blend with the underlying solved surface.
     donors = ~(components.cards | components.independent)

@@ -316,6 +316,41 @@ def test_no_source_component_interpolates_body_and_far_vertex_binds_locally(monk
     assert skin.ids[-1, 0] == 2 and skin.weights[-1, 0] == 1
 
 
+@pytest.mark.parametrize("scale,axis", [(1., 0), (17., 1), (.1, 2)])
+def test_remote_unheated_pieces_follow_supported_chain_only_on_near_ties(scale, axis):
+    # A bent limb and a connector owned by the fork. The panel straddles
+    # two limb segments. Its inner corner and a tiny adjacent fitting are
+    # marginally closer to the connector, despite being far from both.
+    joints = np.array([[0, 0, 0], [1, 0, 0], [1, .25, 0], [1, 1, 0], [-1, 0, 0]])
+    parents = np.array([-1, 0, 1, 2, 0])
+    panel = np.array([[.9, .07, .6], [1.1, .07, .6], [.9, .45, .6], [1.1, .45, .6]])
+    fitting = np.array([[.89, .06, .6], [.89, .055, .6], [.88, .06, .6]])
+    # The last corner of a nearby sliver clearly belongs to the fork.
+    sliver = np.array([[.9, .06, .59], [.9, .055, .59], [.5, .06, .59]])
+    # On this copy only half the area supports the terminal chain.
+    split = panel + [-.2, 0, .4]
+    points = np.vstack([panel, fitting, sliver, fitting + [0, 0, .2], panel - [0, 0, .58], split])
+    faces = np.array([[0, 1, 2], [2, 1, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12],
+                      [13, 14, 15], [15, 14, 16], [17, 18, 19], [19, 18, 20]])
+    asset = Asset.from_data(vertices=np.roll(points, axis, axis=1) * scale, faces=faces,
+                            joints=np.roll(joints, axis, axis=1) * scale, parents=parents,
+                            joint_names=list(map(str, range(len(joints)))))
+    mesh = build_mesh(asset, None, check)
+    distance, ends = binding.nearest_bones(mesh.vertices, asset.joints, parents)
+    owners = parents[ends]
+    assert owners[:10].tolist() == [0, 1, 2, 2, 0, 0, 0, 0, 0, 0]
+    assert owners[17:].tolist() == [0, 0, 2, 2]
+    heat = np.zeros(asset.N)
+    skin, components, _, _ = diffusion.diffuse(mesh, owners, heat, check)
+    binding.transfer(mesh, skin, np.ones(asset.N, bool), components, owners,
+                     distance, 2 * scale, check, asset, heat)
+    assert skin.ids[:10, 0].tolist() == [1, 1, 2, 2, 1, 1, 1, 1, 1, 0]
+    # No local limb support on the isolated copy. The second panel is
+    # close enough to the skeleton for direct distance to be reliable.
+    np.testing.assert_array_equal(skin.ids[10:, 0], owners[10:])
+    np.testing.assert_array_equal(skin.weights[:, 0], 1)
+
+
 def test_fur_sheets_follow_body_gradient_despite_incidental_heat():
     asset = strip(21)
     n = asset.N
