@@ -183,6 +183,68 @@ def test_wall_spill_fades_only_paired_branches_and_preserves_strong_binding(axis
     assert not binding._mirrored_branches(joints, parents, surface).any()
 
 
+@pytest.mark.parametrize("axis, scale", [(0, .1), (1, 1.), (2, 10.)])
+def test_solid_spill_is_local_to_unsupported_branches_and_components(axis, scale):
+    # Two pairs on different forks, with interleaved joint indices.
+    def transform(points):
+        return np.roll(np.array(points, float), axis, axis=1) * scale + 2
+
+    joints = transform([[0, -.5, 0], [0, .5, 0],
+                        [.2, -.5, 0], [-.2, .5, 0], [-.2, -.5, 0], [.2, .5, 0],
+                        [.2, -.5, -.2], [-.2, .5, -.2], [-.2, -.5, -.2], [.2, .5, -.2]])
+    asset = SimpleNamespace(joints=joints, parents=np.array([-1, 0, 0, 1, 0, 1, 2, 3, 4, 5]))
+    surface = SimpleNamespace(axis=axis, center=np.full(3, 2.), scale=scale, thin_shell=False)
+    points = transform([[0, 0, -.4], [.2, -.5, -.1], [.2, .5, -.1], [.05, -.5, -.1],
+                        [0, -.5, -.3], [.2, -.5, -.1]])
+    ids = np.array([[2, 3, 4, 5], [2, 6, 4, 5], [5, 9, 3, 2], [2, 6, 0, 1],
+                    [2, 6, 0, 1], [2, 6, 4, 5]])
+    weights = np.array([[.25] * 4, [.4, .3, .1, .2], [.4, .3, .1, .2],
+                        [.4, .2, .4, 0], [.6, .4, 0, 0], [.4, .3, .1, .2]])
+    labels = np.array([0, 0, 0, 0, 0, 1])
+    distance, _ = binding.nearest_bones(points, joints, asset.parents)
+    heat = np.ones(len(points))
+    skin = diffusion.SparseSkin(ids.copy(), weights.copy())
+    binding.limit_solid_spill(skin, points, asset, surface, labels, heat, distance, check)
+    np.testing.assert_array_equal(skin.weights, weights)
+
+    heat[0] = 0
+    binding.limit_solid_spill(skin, points, asset, surface, labels, heat, distance, check)
+    dense = np.zeros((len(points), len(joints)))
+    np.add.at(dense, (np.arange(len(points))[:, None], skin.ids), skin.weights)
+    np.testing.assert_allclose(dense.sum(1), 1)
+    np.testing.assert_allclose(dense[0, :2], [.5, .5])
+    # No opposite-side or longitudinal spill in either direction.
+    np.testing.assert_allclose(dense[1, 2:], [.4, 0, 0, 0, .3, 0, 0, 0])
+    np.testing.assert_allclose(dense[2, 2:], [0, 0, 0, .4, 0, 0, 0, .3])
+    assert 0 < dense[3, 2] < .4 and dense[3, 2] == pytest.approx(2 * dense[3, 6])
+    np.testing.assert_allclose(dense[4, [2, 6]], [.6, .4])
+    np.testing.assert_array_equal(skin.weights[5], weights[5])
+
+
+def test_unheated_bridge_between_mirrored_forks_recovers_trunk(monkeypatch):
+    # A continuous surface connecting four limbs. Only the ends see heat.
+    asset = strip(11, joints=10)
+    asset.vertices[:, 1] = np.sign(asset.vertices[:, 1]) * .2
+    asset.joints[:] = [[-.8, 0, .4], [.8, 0, .4],
+                       [-.8, -.2, .3], [-.8, .2, .3], [.8, -.2, .3], [.8, .2, .3],
+                       [-.8, -.2, .1], [-.8, .2, .1], [.8, -.2, .1], [.8, .2, .1]]
+    asset.parents[:] = [-1, 0, 0, 0, 1, 1, 2, 3, 4, 5]
+    surface = Surface(asset)
+    surface.axis = 1
+
+    def shaded(asset, mesh, surface, check):
+        owners, distance, heat, reach = binding.sources(asset, mesh, surface, check)
+        heat[abs(mesh.vertices[:, 0]) < .7] = 0
+        return owners, distance, heat, reach
+
+    monkeypatch.setattr(skinning, "sources", shaded)
+    skin, _ = skinning.bind(asset, surface, None, check)
+    trunk = (skin.weights * (skin.ids < 2)).sum(1)
+    np.testing.assert_allclose(trunk[[5, 16]], 1)
+    assert (trunk[[1, 9, 12, 20]] < .1).all()
+    assert ((trunk > .1) & (trunk < .9)).any()
+
+
 @pytest.mark.parametrize("gap", [.004, .2])
 def test_sheet_contact_recovers_hidden_core_and_blends_only_at_attachment(gap):
     asset = strip(21)

@@ -3,7 +3,7 @@ import numpy as np
 
 from src.errors import GenerationError
 from . import quality
-from .binding import (isolate_wings, limit_wall_spill, panel_sources, prune,
+from .binding import (isolate_wings, limit_solid_spill, limit_wall_spill, panel_sources, prune,
                       share_overlapping_tips, sources, transfer)
 from .diffusion import diffuse
 from .mesh import build_mesh
@@ -20,6 +20,7 @@ def bind(asset, surface, ends, check):
     skin, components, proxies, failed = diffuse(mesh, owners, heat, check, surface, asset.parents, distance)
     check()
     missing = prune(skin, mesh.vertices, asset.joints, distance, reach, surface.scale)
+    limit_solid_spill(skin, mesh.vertices, asset, surface, components.labels, heat, distance, check)
     if transfer(mesh, skin, missing, components, owners, distance, surface.scale, check, asset, heat):
         empty = prune(skin, mesh.vertices, asset.joints, distance, reach, surface.scale)
         skin.ids[empty, 0] = owners[empty]

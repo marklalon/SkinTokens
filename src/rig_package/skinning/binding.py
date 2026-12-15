@@ -55,6 +55,104 @@ def _mirrored_branches(joints, parents, surface):
     return branch
 
 
+def _branch_mass(roots, weights):
+    """A rotation at a fork moves all descendants together."""
+    same = roots[:, :, None] == roots[:, None, :]
+    return (same * weights[:, None, :]).sum(2)
+
+
+def _return_to_forks(skin, rows, roots, parents, fade):
+    ids, w = skin.ids[rows], skin.weights[rows]
+    moved = np.where(roots != 0, w * fade, 0)
+    targets = np.where(roots != 0, parents[roots], 0)
+    new_ids, top = _merge(np.column_stack((ids, targets)), np.column_stack((w - moved, moved)))
+    skin.ids[rows] = new_ids
+    skin.weights[rows] = top / top.sum(1)[:, None]
+
+
+def _unsupported_branches(skin, branch, labels, width, heat, distance, check):
+    # Inspect the solve before transfer. An unheated vertex far from any
+    # bone, with only competing lateral subtrees in its four slots, has
+    # lost its trunk support. A single firmly attached limb is not evidence.
+    affected = {}
+    minimum = width.min()
+    for start in range(0, len(skin), 16384):
+        check()
+        block = slice(start, start + 16384)
+        rows = start + np.flatnonzero((heat[block] == 0) & (distance[block] > minimum))
+        if not len(rows):
+            continue
+        w = skin.weights[rows]
+        roots = branch[skin.ids[rows]]
+        mass = _branch_mass(roots, w)
+        mixed = ((roots != 0) | (w == 0)).all(1) & (mass.max(1) <= .8)
+        remote = distance[rows, None] > width[roots]
+        row, slot = np.nonzero(mixed[:, None] & remote & (mass > .1) & (w > 0))
+        found = roots[row, slot]
+        parts = labels[rows[row]]
+        for root in np.unique(found):
+            affected.setdefault(root, set()).update(np.unique(parts[found == root]))
+    return affected
+
+
+def limit_solid_spill(skin, points, asset, surface, labels, heat, distance, check):
+    """Recover torso influence where multiple limbs filled a gap in heat coverage."""
+    if surface.thin_shell or surface.axis is None:
+        return
+    joints, parents = asset.joints, asset.parents
+    branch = _mirrored_branches(joints, parents, surface)
+    if not branch.any():
+        return
+    axis = surface.axis
+    center = surface.center[axis]
+    offset = joints[:, axis] - center
+    width = np.maximum(abs(offset), .04 * surface.scale)
+    affected = _unsupported_branches(skin, branch, labels, width, heat, distance, check)
+    if not affected:
+        return
+
+    # Use the actual rotating segments, excluding the connector owned by
+    # the shared fork. Bound the total influence, preserving joint ratios.
+    segments = {}
+    for root, parts in affected.items():
+        ids = np.flatnonzero(branch == root)
+        links = np.searchsorted(ids, parents[ids])
+        links[0] = -1
+        heads, links = _segments(joints[ids].astype(float), links, surface.scale)
+        # A short connector can lead into a much longer chain.
+        length = norm(heads[1:] - heads[links[1:]])
+        width[root] = max(width[root], np.median(length))
+        segments[root] = heads, links, np.fromiter(parts, dtype=labels.dtype)
+    for start in range(0, len(skin), 16384):
+        check()
+        block = slice(start, start + 16384)
+        roots = branch[skin.ids[block]]
+        w = skin.weights[block]
+        fade = np.zeros_like(w)
+        for root in np.unique(roots):
+            if root not in segments:
+                continue
+            heads, links, parts = segments[root]
+            rows = np.flatnonzero(((roots == root) & (w > 0)).any(1))
+            rows = rows[np.isin(labels[start + rows], parts)]
+            if not len(rows):
+                continue
+            p = points[start + rows]
+            gap, _ = nearest_bones(p, heads, links, check)
+            # Longer lever arms need a wider transition near the plane.
+            lateral = (p[:, axis] - center) * np.sign(offset[root])
+            side = lateral / np.maximum(width[root], .65 * norm(p - joints[root]))
+            cap = np.minimum(side, 1.5 - gap / width[root]).clip(0, 1)
+            same = roots[rows] == root
+            total = (w[rows] * same).sum(1)
+            # Do not pull a firmly bound extremity back to the trunk.
+            excess = (total - cap).clip(min=0) / total
+            fade[rows] += same * (excess * (1 - _smoothstep((total - .85) / .15)))[:, None]
+        rows = np.flatnonzero(fade.any(1))
+        if len(rows):
+            _return_to_forks(skin, start + rows, roots[rows], parents, fade[rows])
+
+
 def limit_wall_spill(skin, points, joints, parents, surface, check):
     """Fade weak, cross-plane diffusion on coupled hollow surfaces."""
     if not surface.thin_shell or surface.axis is None:
@@ -75,17 +173,12 @@ def limit_wall_spill(skin, points, joints, parents, surface, check):
         rows = np.flatnonzero(((roots != 0) & (side < 1) & (w > 0)).any(1))
         if not len(rows):
             continue
-        ids, w, roots = ids[rows], w[rows], roots[rows]
+        w, roots = w[rows], roots[rows]
         # Preserve a firmly bound extremity even where it touches the
         # plane. Transfer only the diffuse part to the shared fork.
-        same = roots[:, :, None] == roots[:, None, :]
-        mass = (same * w[:, None, :]).sum(2)
+        mass = _branch_mass(roots, w)
         fade = (1 - _smoothstep(side[rows])) * (1 - _smoothstep(2 * mass - 1))
-        moved = np.where(roots != 0, w * fade, 0)
-        targets = np.where(roots != 0, parents[roots], 0)
-        new_ids, top = _merge(np.column_stack((ids, targets)), np.column_stack((w - moved, moved)))
-        skin.ids[start + rows] = new_ids
-        skin.weights[start + rows] = top / top.sum(1)[:, None]
+        _return_to_forks(skin, start + rows, roots, parents, fade)
 
 
 def _fork_sources(heads, links, surface, points, distance, ends, check):
