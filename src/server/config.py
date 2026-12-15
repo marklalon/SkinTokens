@@ -125,6 +125,8 @@ EMPTY_CACHE_AFTER_INFERENCE = env_flag("SKINTOKENS_EMPTY_CACHE_AFTER_INFERENCE",
 # Fast decode: SDPA attention + static KV cache + CUDA-graph capture gives ~2x
 # on the autoregressive decoding stage, which dominates wall time.
 FAST_DECODE = env_flag("SKINTOKENS_FAST_DECODE", True)
+# Pack Qwen3 projections for batches containing only skeleton requests.
+FUSE_SKELETON = env_flag("SKINTOKENS_FUSE_SKELETON", True)
 # Deterministic kernels, so the same (input, seed, num_samples) gives the same
 # rig whichever worker serves it and across restarts; costs decode speed
 # (src.data.seeding.enable_deterministic_kernels). Off: reproducible only

@@ -388,3 +388,47 @@ def test_host_waits_for_a_delayed_snapshot_at_the_steps_ahead_limit(model):
     finished = decoder.step()
     assert waited == [True] and [item.key for item in finished] == ["short"]
     assert len(finished[0].generated_ids) == 1 and decoder.active == 0
+
+
+def test_projection_fusion_only_replays_for_skeleton_batches(model):
+    decoder = BatchDecoder(model, 2, 16, prompt_length=PROMPT + 2)
+    decoder.capture(fuse_skeleton=True)
+    assert set(decoder._skeleton_graphs) == {1, 2}
+    assert len(decoder._packed_weights) == 2 * model.transformer.config.num_hidden_layers
+    for module in model.transformer.modules():
+        if isinstance(module, torch.nn.Linear):
+            assert "forward" not in vars(module)
+
+    replayed = []
+    for kind, graphs in [("base", decoder._graphs), ("packed", decoder._skeleton_graphs)]:
+        for bucket, graph in list(graphs.items()):
+            def replay(kind=kind, bucket=bucket, graph=graph):
+                replayed.append((kind, bucket))
+                graph.replay()
+            graphs[bucket] = SimpleNamespace(replay=replay)
+
+    decoder.insert("full", *make_prompt(model, 0))
+    decoder.insert("skeleton", *make_prompt(model, 1), skeleton_only=True)
+    decoder.step()
+    assert decoder.remove("full")
+    decoder.step()
+    decoder.insert("another", *make_prompt(model, 2), skeleton_only=True)
+    decoder.step()
+    assert replayed == [("base", 2), ("packed", 1), ("packed", 2)]
+    finished, _ = run_rows(decoder, {})
+    assert set(finished) == {"skeleton", "another"}
+    for ids in finished.values():
+        assert len(ids) == 16 or ids[-1] == model.tokenizer.eos
+
+
+def test_projection_capture_restores_model_on_failure(model, monkeypatch):
+    decoder = BatchDecoder(model, 1, 8, prompt_length=PROMPT + 2)
+    def fail_on_packed(step, pool, graphs):
+        if graphs is decoder._skeleton_graphs:
+            assert "forward" in vars(model.transformer.model.layers[0].self_attn.q_proj)
+            raise RuntimeError("failed capture")
+    monkeypatch.setattr(decoder, "_capture_buckets", fail_on_packed)
+    with pytest.raises(RuntimeError, match="failed capture"):
+        decoder.capture(fuse_skeleton=True)
+    assert "forward" not in vars(model.transformer.model.layers[0].self_attn.q_proj)
+    assert "forward" not in vars(model.transformer.model.layers[0].mlp.up_proj)

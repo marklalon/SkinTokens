@@ -300,7 +300,7 @@ def _build_decoder(slots: int):
     decoder = BatchDecoder(model, slots, config.MAX_NEW_TOKENS,
                            prompt_length=prompt["inputs_embeds"].shape[0],
                            compile_step=compile_step)
-    decoder.capture()
+    decoder.capture(fuse_skeleton=config.FUSE_SKELETON)
     # One row through prefill and a few steps, so neither compiles on a request.
     decoder.insert("prewarm", prompt["inputs_embeds"], prompt["start_tokens"])
     for _ in range(16):

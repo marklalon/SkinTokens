@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import gc
 import logging
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -76,6 +77,7 @@ class _SlotCache:
 class _Row:
     key: Any
     slot: int
+    skeleton_only: bool
     # The latest status read for this row (see _status), or None.
     status: Optional[List[int]] = None
 
@@ -94,6 +96,45 @@ class _Snapshot:
     event: Any
     rows: Dict[int, _Row] = field(default_factory=dict)  # slot -> row identity at request time
     step: int = 0
+
+
+def _pack_group(stack, projections):
+    """During capture Qwen3 calls these projections in order on the same input."""
+    widths = [proj.out_features for proj in projections]
+    weight = torch.cat([proj.weight for proj in projections])
+    parts = []
+
+    def project(index):
+        def forward(x):
+            if index == 0:
+                parts[:] = torch.nn.functional.linear(x, weight).split(widths, dim=-1)
+            return parts[index]
+        return forward
+
+    for index, proj in enumerate(projections):
+        proj.forward = project(index)
+        stack.callback(delattr, proj, "forward")
+    return weight
+
+
+@contextmanager
+def _packed_projections(transformer):
+    """Temporarily combine QKV and gate/up for single-token graph capture.
+
+    Prefill and the regular graphs keep the original operators. Only the packed
+    weights need to survive capture, as the CUDA graphs reference their storage.
+    """
+    groups = []
+    for layer in transformer.model.layers:
+        attn, mlp = layer.self_attn, layer.mlp
+        groups.extend([(attn.q_proj, attn.k_proj, attn.v_proj),
+                       (mlp.gate_proj, mlp.up_proj)])
+    if any(type(p) is not torch.nn.Linear or p.bias is not None or "forward" in vars(p)
+           for group in groups for p in group):
+        yield []
+        return
+    with ExitStack() as stack:
+        yield [_pack_group(stack, group) for group in groups]
 
 
 class BatchDecoder:
@@ -163,6 +204,8 @@ class BatchDecoder:
         self._cache_slots = torch.arange(self.length, **long)
 
         self._rows: List[_Row] = []  # occupied slots 0..n-1, in slot order
+        self._skeleton_graphs: Dict[int, torch.cuda.CUDAGraph] = {}
+        self._packed_weights: List[Tensor] = []
         self._graphs: Dict[int, torch.cuda.CUDAGraph] = {}
         # Each graph's cache: its index tensors were made outside the graph,
         # which reads them in place, so they must outlive it.
@@ -245,7 +288,7 @@ class BatchDecoder:
         self._stop_id[slot] = stop_id
         self._done[slot:slot + 1].copy_((first == stop_id) | (self.max_new_tokens <= 1))
         self._write_status(slot)
-        self._rows.append(_Row(key, slot))
+        self._rows.append(_Row(key, slot, skeleton_only))
 
     def _write_status(self, slot: int) -> None:
         s = slice(slot, slot + 1)
@@ -347,7 +390,7 @@ class BatchDecoder:
                           self._pos[:b])
 
     @torch.inference_mode()
-    def capture(self) -> None:
+    def capture(self, *, fuse_skeleton=False) -> None:
         """Capture each bucket's step as a CUDA graph (on this thread, once)."""
         pool = torch.cuda.graph_pool_handle()
         step = self._step
@@ -365,23 +408,39 @@ class BatchDecoder:
         try:
             # Autocast wraps the capture (not the other way round), as in generate().
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                for b in self.buckets:
-                    cache = self._caches[b] = self._cache(b)
-                    stream = torch.cuda.Stream()
-                    stream.wait_stream(torch.cuda.current_stream())
-                    with torch.cuda.stream(stream):
-                        for _ in range(3):  # compile kernels, settle allocations
-                            step(b, cache)
-                    torch.cuda.current_stream().wait_stream(stream)
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph, pool=pool):
-                        step(b, cache)
-                    self._graphs[b] = graph
+                self._caches = {b: self._cache(b) for b in self.buckets}
+                self._capture_buckets(step, pool, self._graphs)
+                if fuse_skeleton and self.transformer.config.model_type == "qwen3":
+                    with _packed_projections(self.transformer) as weights:
+                        if weights:
+                            self._packed_weights = weights
+                            # Four bucket sizes with two projection layouts plus
+                            # warmup guards can exceed Dynamo's default of eight.
+                            if self.compile_step:
+                                cfg = torch._dynamo.config
+                                with cfg.patch(recompile_limit=max(cfg.recompile_limit, 16)):
+                                    self._capture_buckets(step, pool, self._skeleton_graphs)
+                            else:
+                                self._capture_buckets(step, pool, self._skeleton_graphs)
         finally:
             if gc_was_enabled:
                 gc.enable()
         torch.cuda.synchronize()
         self._reset()
+
+    def _capture_buckets(self, step, pool, graphs):
+        for b in self.buckets:
+            cache = self._caches[b]
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                for _ in range(3):  # compile kernels, settle allocations
+                    step(b, cache)
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=pool):
+                step(b, cache)
+            graphs[b] = graph
 
     def _reset(self) -> None:
         self._rows.clear()
@@ -395,7 +454,11 @@ class BatchDecoder:
         ended (read a few steps late), whose slots are free again."""
         if not self._rows:
             return []
-        self._graphs[self._bucket()].replay()
+        # Never change the arithmetic of a full rig in a mixed batch.
+        graphs = self._graphs
+        if self._skeleton_graphs and all(row.skeleton_only for row in self._rows):
+            graphs = self._skeleton_graphs
+        graphs[self._bucket()].replay()
         self._steps += 1
         return self._read_status(wait=False)
 

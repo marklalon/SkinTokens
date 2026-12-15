@@ -12,6 +12,12 @@ from tqdm import tqdm
 
 os.environ["XFORMERS_IGNORE_FLASH_VERSION_CHECK"] = "1"
 
+if __name__ == "__main__":
+    # A one-shot CLI run cannot amortize compilation. Set these before the
+    # server config is imported, without affecting callers that import demo.
+    os.environ["SKINTOKENS_FAST_DECODE"] = "0"
+    os.environ["SKINTOKENS_GRAMMAR_COMPILE"] = "0"
+
 
 def _install_lightning_stub() -> None:
     """Register a minimal stand-in for ``lightning`` before ``src`` imports it.
@@ -189,10 +195,9 @@ def run_rig(
     # at the cost of ~25% decode speed.
     if os.environ.get("SKINTOKENS_DETERMINISTIC", "0").strip().lower() in {"1", "true", "yes", "on"}:
         enable_deterministic_kernels()
-    # Same decode setup as the server (src/server/pipeline.py): generate() checks
-    # for its end one step late instead of syncing every token, and the fast path
-    # decodes over a static KV cache with CUDA-graph replay.
-    decode_attention.register()
+    # Deferred stopping works with eager decoding too.
+    if server_config.FAST_DECODE:
+        decode_attention.register()
     enable_cuda_deferred_stop()
     load_model(model_ckpt, hf_path)
 
@@ -211,6 +216,8 @@ def run_rig(
         except Exception as exc:
             print(f"[fast-decode] unavailable ({exc}); using the default path")
             fast_decode = False
+    if not fast_decode:
+        generate_kwargs["disable_compile"] = True
     print(f"[fast-decode] {'on' if fast_decode else 'off'}"
           + (f" ({decode_attention.DECODE_ATTN_MODE} attention, {server_config.FAST_DECODE_BACKEND})"
              if fast_decode else ""))

@@ -132,6 +132,10 @@ python demo.py --input examples/ --output results/
 python demo.py --input examples/ --output results/ --skeleton-only --no-auto-ground
 ```
 
+Standalone `demo.py` skips decoder and grammar compilation for one-shot runs.
+It still uses the GPU and KV cache. Server warmup and imported `demo.run_rig`
+keep their configured decode settings.
+
 `demo.py` exports a skinned-mesh-only `.glb`, without materials or textures. For a single file, the default output is `outputs/{input_name}_bind.glb`; specify an explicit output directory for directory inputs. Multiple samples add `_0`, `_1`, etc. to the output stem. Both the CLI and Python client ground the result by default; pass `--no-auto-ground` to preserve placement (the client requires `--output-format rig` for this option).
 
 ### Skeleton-only inference
@@ -226,6 +230,15 @@ request at a time through `transformers`' `generate`, as before.
 Start with one worker per GPU: additional workers duplicate model memory and
 split requests that could otherwise share a batch. Benchmark before increasing
 the worker count.
+
+With continuous batching, `SKINTOKENS_FUSE_SKELETON=1` (default) captures
+additional CUDA graphs with combined QKV and gate/up projections for Qwen3.
+Only decode steps where every active row requested `skeleton_only` use them.
+Prefill, mixed batches, full rigs and the local demo keep their original
+operators. The extra graphs and packed weights increase startup time and GPU
+memory use. Floating-point rounding can change coordinates and subsequent
+token choices. Set `SKINTOKENS_FUSE_SKELETON=0` before starting the worker to
+disable this optimization.
 
 With `SKINTOKENS_FAST_DECODE_BACKEND=inductor` (the Compose default), the
 step is compiled before it is captured: startup takes longer, but each step

@@ -67,6 +67,7 @@ services:
       SKINTOKENS_EMPTY_CACHE_AFTER_INFERENCE: 1
       SKINTOKENS_FAST_DECODE: 1
       SKINTOKENS_FAST_DECODE_BACKEND: inductor
+      SKINTOKENS_FUSE_SKELETON: ${SKINTOKENS_FUSE_SKELETON:-1}
       # torch.compile's on-disk caches (inductor FX graphs, AOTAutograd, Triton
       # kernels) on the volume, so a recreated container reuses the compiled
       # decode step instead of rebuilding it at every start. The CUDA graphs
