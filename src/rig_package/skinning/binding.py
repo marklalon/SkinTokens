@@ -480,6 +480,33 @@ def isolate_supports(skin, mesh, components, asset, region, check):
         skin.weights[block] = (weights / weights.sum(axis=1, keepdims=True))[group]
 
 
+def _blocked_sources(mesh, surface, start, ray, distance):
+    """Test visibility from a contiguous block of welded vertices."""
+    points = mesh.vertices[start:start + len(ray)]
+    eps = surface.scale * 1e-5
+    hit, facing, face = surface.cast_faces(points + eps * ray, ray)
+    limit = distance - 2 * eps
+    blocked = hit < limit
+    # A ray coplanar with an incident triangle to float32 precision can
+    # hit that triangle anywhere along its path. Only retry such self-hits.
+    tolerance = 4 * np.finfo(np.float32).eps * surface.scale
+    rows = np.flatnonzero(blocked & (face >= 0) & (abs(facing) * distance <= tolerance))
+    if not len(rows):
+        return blocked
+    tri = mesh.original_to_node[surface.faces[face[rows]]]
+    own = (tri == (start + rows)[:, None]).any(1)
+    retry = rows[own]
+    if len(retry):
+        # Shift out of the plane so a real wall behind it still blocks heat.
+        u, v, w = mesh.vertices[tri[own]].astype(float).transpose(1, 0, 2)
+        normal = unit(np.cross(v - u, w - u))
+        normal[facing[retry] < 0] *= -1
+        origin = points[retry] + eps * (ray[retry] + normal)
+        hit, _ = surface.cast(origin, ray[retry])
+        blocked[retry] = hit < limit[retry]
+    return blocked
+
+
 def sources(asset, mesh, surface, check):
     joints = asset.joints.astype(float)
     heads, links = _segments(joints, asset.parents, surface.scale)
@@ -489,7 +516,6 @@ def sources(asset, mesh, surface, check):
     owners = links[ends]
     # Integrated heat scales with local surface area, so increasing the
     # tessellation doesn't make joint transitions sharper.
-    eps = surface.scale * 1e-5
     heat = _heat(mesh, distance, surface.scale)
     for start in range(0, len(points), 32768):
         check()
@@ -500,8 +526,7 @@ def sources(asset, mesh, surface, check):
         target = a + d * np.clip(((p - a) * d).sum(1), 0, norm(heads[ends[s]] - a))[:, None]
         ray = unit(target - p)
         if surface.scene is not None:
-            hit, _ = surface.cast(p + eps * ray, ray)
-            heat[s][hit < distance[s] - 2 * eps] = 0
+            heat[s][_blocked_sources(mesh, surface, start, ray, distance[s])] = 0
 
     reach = np.zeros(len(joints))
     np.maximum.at(reach, links[1:], norm(heads[1:] - heads[links[1:]]))
@@ -566,8 +591,9 @@ def recover_sources(mesh, components, owners, heat, distance, parents, scale):
 
     # Long open sheets may surround a chain far beyond the solid surface.
     # A single visible corner must not rigidly pin the entire sheet.
-    if components.sheets.any():
-        rows = np.flatnonzero(components.sheets[labels])
+    sheets = components.sheets & ~components.independent
+    if sheets.any():
+        rows = np.flatnonzero(sheets[labels])
         lo = np.full((len(size), 3), np.inf)
         hi = -lo
         np.minimum.at(lo, labels[rows], mesh.vertices[rows])
@@ -679,7 +705,7 @@ def _nearby_parts(points, parts, count, scale, check):
     return groups[parts]
 
 
-def _resolve_fork_ties(mesh, skin, missing, components, owners, distance, scale, check, asset, heat):
+def _resolve_fork_ties(mesh, skin, detached, components, owners, distance, scale, check, asset):
     """Keep ambiguous nearest-segment fallbacks on a locally supported limb."""
     labels, size = components.labels, components.size
     parents = asset.parents
@@ -687,10 +713,6 @@ def _resolve_fork_ties(mesh, skin, missing, components, owners, distance, scale,
     forks = degree > 1
     if not forks.any():
         return
-    # Only fully unheated pieces far from the skeleton lack reliable local
-    # constraints. A failed solve, a seam or an unused vertex is not evidence.
-    detached = np.bincount(labels[missing & (heat == 0)], minlength=len(size)) == size
-    detached &= components.area > 0
     rows = np.flatnonzero(detached[labels] & (distance > .08 * scale))
     if not forks[owners[rows]].any():
         return
@@ -729,6 +751,47 @@ def _resolve_fork_ties(mesh, skin, missing, components, owners, distance, scale,
         skin.ids[target[tied], 0] = ids[links[ends[tied]]]
 
 
+def _limit_detached_projections(skin, projected, rows, gaps, labels, detached, parents,
+                                contact, remote, check):
+    """Keep a distant donor on another limb from capturing a free corner."""
+    degree = np.bincount(parents[1:], minlength=len(parents))
+    if not (degree > 1).any():
+        return
+    near = np.flatnonzero(detached[labels[rows]] & (gaps[rows] < contact))
+    if not len(near):
+        return
+    chain, terminal = _terminal_chains(parents, degree)
+    # Require all contacts to agree on a terminal chain, both geometrically
+    # and in the solved weights. Different joints on that chain can blend.
+    parts = labels[rows[near]]
+    roots = chain[skin.ids[rows[near], 0]]
+    same = chain[projected.ids[near]] == roots[:, None]
+    supported = terminal[roots] & ((projected.weights[near] * same).sum(1) >= .7)
+    anchor = np.full(len(detached), -1, np.int32)
+    np.maximum.at(anchor, parts, roots)
+    anchor[parts[~supported | (anchor[parts] != roots)]] = -1
+
+    # Reject the projection before card smoothing and rigid attachment.
+    # Leave real contacts, ambiguous parts and joint transitions intact.
+    for start in range(0, len(rows), 16384):
+        check()
+        block = rows[start:start + 16384]
+        root = anchor[labels[block]]
+        far = remote[block] & (gaps[block] >= contact) & np.isfinite(gaps[block])
+        idx = np.flatnonzero(far & (root == chain[skin.ids[block, 0]]))
+        if not len(idx):
+            continue
+        ids = projected.ids[start + idx]
+        weights = projected.weights[start + idx]
+        # A blended donor that still supports the attached limb can carry
+        # a legitimate transition. Require a majority on one disjoint
+        # terminal chain, so a trace influence cannot veto a torso donor.
+        overlap = ((chain[ids] == root[idx, None]) & (weights > 0)).any(1)
+        dominant = _branch_mass(chain[ids], weights) > .5
+        reject = ~overlap & (terminal[ids] & dominant).any(1)
+        gaps[block[idx[reject]]] = np.inf
+
+
 def transfer(mesh, skin, missing, components, owners, distance, scale, check, asset=None, heat=None):
     """Attach nearby sheets and fill missing rows. Return whether weights changed."""
     labels, parts, size = components.labels, components.parts, components.size
@@ -740,9 +803,13 @@ def transfer(mesh, skin, missing, components, owners, distance, scale, check, as
     skin.ids[missing] = 0
     skin.ids[missing, 0] = owners[missing]
     skin.weights[missing] = (1, 0, 0, 0)
-    # Refine the fallback first so a valid projection below always wins.
+    # Only fully unheated pieces lack local constraints. A failed solve,
+    # a seam or an unused vertex is not evidence of a detached part.
+    detached = np.zeros(len(size), bool)
     if asset is not None and heat is not None and missing.any():
-        _resolve_fork_ties(mesh, skin, missing, components, owners, distance, scale, check, asset, heat)
+        detached = np.bincount(labels[missing & (heat == 0)], minlength=len(size)) == size
+        detached &= components.area > 0
+        _resolve_fork_ties(mesh, skin, detached, components, owners, distance, scale, check, asset)
     # A self-supported sheet is never a donor. Only its attachment can
     # blend with the underlying solved surface.
     donors = ~(components.cards | components.independent)
@@ -766,11 +833,16 @@ def transfer(mesh, skin, missing, components, owners, distance, scale, check, as
         projected.ids[start:start + len(block)] = ids
         projected.weights[start:start + len(block)] = weights / np.maximum(total[:, None], 1e-8)
 
+    contact = .0075 * scale
+    if detached.any():
+        _limit_detached_projections(skin, projected, rows, gaps, labels, detached,
+                                    asset.parents, contact, distance > .08 * scale, check)
+
     # Require contact at the base. Only a supported hidden tip can bend
     # independently beyond the range of a valid body projection.
     nearest = np.full(len(size), np.inf)
     np.minimum.at(nearest, labels[rows], gaps[rows])
-    cards &= nearest < .0075 * scale
+    cards &= nearest < contact
     tips = None
     if asset is not None and heat is not None and cards.any():
         tips = _hidden_card_tips(mesh.vertices, asset.joints, asset.parents, components,

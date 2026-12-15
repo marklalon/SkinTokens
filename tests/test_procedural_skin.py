@@ -104,6 +104,32 @@ def test_only_opposite_boundary_edges_within_one_instance_weld():
         quality.validate(skin, mesh, asset.J)
 
 
+@pytest.mark.parametrize("wall", [False, True])
+def test_grazing_self_hit_rechecks_visibility_without_ignoring_other_faces(monkeypatch, wall):
+    # The first ray runs along a triangle starting at vertex 1. A wall
+    # can block it further along the path even if the first hit is spurious.
+    x = .3 if wall else 1.2
+    asset = Asset.from_data(vertices=np.array([[0, 1, 0], [0, 0, 0], [1, -1, 0],
+                                               [x, -1, -1], [x, 1, -1], [x, 0, 1]]),
+                            faces=np.array([[0, 0, 0], [0, 1, 2], [3, 4, 5]]),
+                            joints=np.array([[.5, 0, 0], [1., 0, 0]]),
+                            parents=np.array([-1, 0]), joint_names=["a", "b"])
+    mesh = build_mesh(asset, None, check)
+    surface = Surface(asset)
+    cast = surface.cast_faces
+
+    def grazing(points, directions):
+        if len(points) == 2:
+            # The other near-parallel hit belongs to an unrelated face.
+            return np.full(2, .1), np.zeros(2), np.array([1, 2])
+        assert len(points) == 1 and abs(points[0, 2]) > 0
+        return cast(points, directions)
+
+    monkeypatch.setattr(surface, "cast_faces", grazing)
+    blocked = binding._blocked_sources(mesh, surface, 1, np.array([[1., 0, 0]] * 2), np.full(2, .5))
+    np.testing.assert_array_equal(blocked, [wall, True])
+
+
 def double_wall(gap=.004, connected=True):
     asset = strip(100)
     n = asset.N
@@ -349,6 +375,158 @@ def test_remote_unheated_pieces_follow_supported_chain_only_on_near_ties(scale, 
     # close enough to the skeleton for direct distance to be reliable.
     np.testing.assert_array_equal(skin.ids[10:, 0], owners[10:])
     np.testing.assert_array_equal(skin.weights[:, 0], 1)
+
+
+@pytest.fixture
+def octahedron():
+    shell = .2 * np.vstack([np.eye(3), -np.eye(3)])
+    faces = np.array([[0, 1, 2], [1, 3, 2], [3, 4, 2], [4, 0, 2],
+                      [1, 0, 5], [3, 1, 5], [4, 3, 5], [0, 4, 5]])
+    return shell, faces
+
+
+@pytest.mark.parametrize("scale,axis,case", [(1., 0, "paired"), (.1, 1, "branched"),
+                                             (10., 2, "offset"), (1., 2, "open")])
+def test_articulated_shells_exclude_connector_but_keep_joint_blends(octahedron, scale, axis, case):
+    # Two octahedral housings on a chain with a coincident helper pivot.
+    joints = np.array([[0, 0, 0], [1, 0, 0], [1, 0, 0], [1, .6, 0], [-1, 0, 0]])
+    parents = np.array([-1, 0, 1, 2, 0])
+    if case == "branched":
+        # A distal fork must not disable the upstream articulation.
+        joints = np.vstack([joints, [.9, 1, 0], [1.1, 1, 0]])
+        parents = np.r_[parents, 3, 3]
+    shell, faces = octahedron
+    second = faces.copy()
+    if case == "open":
+        # A duplicated triangle hides a hole from a face-count check.
+        second[0] = second[1]
+    cap = np.array([[1.1, -.05, 0], [1.15, -.05, 0], [1.1, -.1, 0]])
+    # An inboard fitting and a continuous surface reaching back to the
+    # fork should stay there even though they pass close to the pivot.
+    bridge = np.array([[1.1, 0, .05], [1.1, .1, .05], [.1, 0, .05]])
+    end = joints[3] + [0, .4, 0] if case == "offset" else joints[3]
+    points = np.vstack([shell + joints[1], shell + end, cap, cap - [.25, 0, 0], bridge])
+    asset = Asset.from_data(vertices=np.roll(points, axis, axis=1) * scale,
+                            faces=np.vstack([faces, second + 6, np.arange(12, 21).reshape(-1, 3)]),
+                            joints=np.roll(joints, axis, axis=1) * scale, parents=parents,
+                            joint_names=list(map(str, range(len(joints)))))
+    mesh = build_mesh(asset, None, check)
+    owners = np.zeros(asset.N, int)
+    owners[6:12] = [0, 2, 3, 0, 2, 3]
+    heat = np.ones(asset.N)
+    skin, _, _, _ = diffusion.diffuse(mesh, owners, heat, check, Surface(asset), parents,
+                                      np.ones(asset.N) * scale, asset.joints)
+    paired = case in ("paired", "branched")
+    np.testing.assert_array_equal(skin.ids[:6, 0], 1 if paired else 0)
+    np.testing.assert_array_equal(skin.ids[12:15, 0], 1 if paired else 0)
+    np.testing.assert_array_equal(skin.ids[15:, 0], 0)
+    if paired:
+        np.testing.assert_array_equal(owners[6:12], [2, 2, 3, 2, 2, 3])
+        assert (skin.weights[6:12, 1] > 0).all()
+        assert np.isin(skin.ids[6:12, :2], [2, 3]).all()
+    else:
+        np.testing.assert_array_equal(owners[6:12], [0, 2, 3, 0, 2, 3])
+    np.testing.assert_allclose(skin.weights.sum(1), 1)
+
+
+def test_joint_shells_leave_sibling_connector_and_distant_blends_intact(octahedron):
+    joints = np.array([[0, 0, 0], [1, 0, 0], [1, .6, 0], [2, .55, 0], [1, 1.5, 0]])
+    parents = np.array([-1, 0, 1, 0, 2])
+    shell, faces = octahedron
+    # The connector to joint 3 passes between the housings on chain 1.
+    fitting = [[1.1, .30, 0], [1.15, .315, 0], [1.1, .30, .05]]
+    strip = [[1, .5, .05], [1, 1.5, .05], [1.05, 1.5, .05]]
+    asset = Asset.from_data(vertices=np.vstack([shell + joints[1], shell + joints[2], fitting, strip]),
+                            faces=np.vstack([faces, faces + 6, [12, 13, 14], [15, 16, 17]]),
+                            joints=joints, parents=parents, joint_names=list("abcde"))
+    mesh = build_mesh(asset, None, check)
+    _, ends = binding.nearest_bones(mesh.vertices, joints, parents)
+    np.testing.assert_array_equal(ends[12:15], 3)
+    owners = parents[ends]
+    owners[15:] = [0, 2, 2]
+    heat = np.ones(asset.N)
+    skin, _, _, _ = diffusion.diffuse(mesh, owners, heat, check, Surface(asset), parents,
+                                      np.ones(asset.N), asset.joints)
+    np.testing.assert_array_equal(skin.ids[:6, 0], 1)
+    np.testing.assert_array_equal(skin.ids[12:15, 0], 0)
+    np.testing.assert_array_equal(owners[15:], [0, 2, 2])
+    assert (skin.weights[15:, 1] > 0).all()
+
+
+@pytest.mark.parametrize("scale,axis", [(1., 0), (.1, 1), (12., 2)])
+def test_detached_parts_inherit_contact_across_multiple_gaps(octahedron, scale, axis):
+    # A short chain of separate fittings runs out from the second pivot.
+    # Only the first one is in contact range of the pivot itself. Another
+    # fitting sits against a solved part on the stationary side.
+    shell, faces = octahedron
+    joints = np.array([[0, 0, 0], [1, 0, 0], [1, 0, 0], [1, .6, 0], [-1, 0, 0]])
+    parents = np.array([-1, 0, 1, 2, 0])
+    patch = np.array([[0, 0, 0], [.01, 0, 0], [0, .01, 0]])
+    offsets = [[.78, 0, 0], [.74, 0, 0], [1.22, .6, 0], [1.26, .6, 0],
+               [1.30, .6, 0], [1.34, .6, 0], [1.60, .6, 0]]
+    points = np.vstack([shell + joints[1], shell + joints[3], *(patch + v for v in offsets)])
+    asset = Asset.from_data(vertices=np.roll(points, axis, axis=1) * scale,
+                            faces=np.vstack([faces, faces + 6, np.arange(12, len(points)).reshape(-1, 3)]),
+                            joints=np.roll(joints, axis, axis=1) * scale, parents=parents,
+                            joint_names=list("abcde"))
+    mesh = build_mesh(asset, None, check)
+    owners = np.full(asset.N, 2)
+    owners[12:15] = 0
+    owners[23] = owners[27] = 4
+    heat = np.zeros(asset.N)
+    heat[:15] = heat[27] = 1
+    skin, _, _, _ = diffusion.diffuse(mesh, owners, heat, check, Surface(asset), parents,
+                                      np.ones(asset.N) * scale, asset.joints)
+    pending = skin.weights.sum(1) == 0
+    np.testing.assert_array_equal(skin.ids[:6, 0], 1)
+    np.testing.assert_array_equal(skin.ids[12:18, 0], 0)
+    np.testing.assert_array_equal(skin.ids[18:27, 0], 3)
+    # A visible competing source is a veto, and an island across an air
+    # gap is left for normal fallback even if its nearest bone agrees.
+    np.testing.assert_array_equal(skin.ids[27:30, 0], 4)
+    np.testing.assert_array_equal(skin.weights[:30].sum(1), 1)
+    np.testing.assert_array_equal(pending, np.arange(asset.N) >= 30)
+
+
+@pytest.mark.parametrize("case", ["foreign", "same", "mixed", "trace", "no_contact", "conflict"])
+def test_detached_panel_rejects_disjoint_projection_only_with_consistent_contact(case):
+    # A panel on the first chain extends beyond the solved surface. At its
+    # free edge a different surface falls within projection range.
+    joints = [[0, -.6, 0], [.5, 0, 0], [.5, .4, 0], [.5, .8, 0], [.1, 0, 0], [.1, .8, 0]]
+    parents = np.array([-1, 0, 1, 2, 0, 4])
+    panel = np.array([[.35, .2, .22], [.38, .2, .22], [.35, .7, .22], [.38, .7, .22]])
+    base = panel.copy()
+    base[2:, 1] = .3
+    base[:, 2] -= .04 if case == "no_contact" else .005
+    donor = np.array([[.2, .6, .15], [.26, .6, .15], [.2, .8, .15], [.26, .8, .15]])
+    quad = np.array([[0, 1, 2], [2, 1, 3]])
+    asset = Asset.from_data(vertices=np.vstack([panel, base, donor]),
+                            faces=np.vstack([quad, quad + 4, quad + 8]),
+                            joints=np.array(joints), parents=parents,
+                            joint_names=list(map(str, range(len(joints)))))
+    mesh = build_mesh(asset, None, check)
+    distance, ends = binding.nearest_bones(mesh.vertices, asset.joints, parents)
+    owners = parents[ends]
+    assert owners[:4].tolist() == [1, 1, 2, 2]
+    heat = np.ones(asset.N)
+    heat[:4] = 0
+    skin, components, _, _ = diffusion.diffuse(mesh, owners, heat, check)
+    # Contact support may be split across two joints on one chain.
+    skin.ids[4:8, :2] = [1, 2]
+    skin.weights[4:8, :2] = [.6, .4]
+    if case == "conflict":
+        skin.ids[5, :2] = [4, 5]
+    skin.ids[8:, :2] = {"same": [1, 2], "mixed": [4, 2], "trace": [0, 4]}.get(case, [4, 0])
+    skin.weights[8:, :2] = [.999, .001] if case == "trace" else [.6, .4]
+    binding.transfer(mesh, skin, heat == 0, components, owners, distance, 2., check, asset, heat)
+    np.testing.assert_allclose(skin.weights.sum(1), 1)
+    np.testing.assert_array_equal(skin.ids[:2, :2], skin.ids[4:6, :2])
+    if case == "foreign":
+        np.testing.assert_array_equal(skin.ids[2:4, 0], 2)
+        np.testing.assert_array_equal(skin.weights[2:4, 0], 1)
+    else:
+        np.testing.assert_array_equal(skin.ids[2:4, :2], skin.ids[8:10, :2])
+        np.testing.assert_allclose(skin.weights[2:4], skin.weights[8:10])
 
 
 def test_fur_sheets_follow_body_gradient_despite_incidental_heat():

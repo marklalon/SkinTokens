@@ -17,7 +17,8 @@ def bind(asset, surface, ends, check):
     owners, distance, heat, reach = sources(asset, mesh, surface, check)
     panels = panel_sources(asset, mesh, surface, owners, distance, heat, reach, check)
     check()
-    skin, components, proxies, failed = diffuse(mesh, owners, heat, check, surface, asset.parents, distance)
+    skin, components, proxies, failed = diffuse(mesh, owners, heat, check, surface, asset.parents,
+                                                distance, asset.joints)
     check()
     missing = prune(skin, mesh.vertices, asset.joints, distance, reach, surface.scale)
     limit_solid_spill(skin, mesh.vertices, asset, surface, components.labels, heat, distance, check)

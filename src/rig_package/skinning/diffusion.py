@@ -5,6 +5,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import splu
 
 from ..glb_io import SparseSkin
+from .assemblies import assembly_sources
 from .binding import recover_sources
 from .mesh import Components, adjacency, couple_walls
 
@@ -127,14 +128,17 @@ def _solve(points, graph, heat, owners, rows, skin, budget, check):
     return True
 
 
-def diffuse(mesh, owners, heat, check, surface=None, parents=None, distance=None):
+def diffuse(mesh, owners, heat, check, surface=None, parents=None, distance=None, joints=None):
     graph = adjacency(mesh, check)
     components = Components(mesh, graph)
     labels = components.labels
     count = len(components.size)
+    fixed = None
     if surface is not None and surface.thin_shell:
         graph = couple_walls(mesh, graph, labels, surface, check)
     elif parents is not None:
+        if joints is not None:
+            fixed = assembly_sources(mesh, components, parents, joints, owners, heat, check)
         recover_sources(mesh, components, owners, heat, distance, parents, surface.scale)
     n = len(labels)
     skin = SparseSkin(np.zeros((n, 4), np.int32), np.zeros((n, 4), np.float32))
@@ -144,8 +148,12 @@ def diffuse(mesh, owners, heat, check, surface=None, parents=None, distance=None
     np.minimum.at(lower, labels[active], owners[active])
     np.maximum.at(upper, labels[active], owners[active])
 
-    # A single heat owner gives the exact constant solution, even on vertices
-    # without line of sight. Leave entirely unheated components for transfer.
+    if fixed is not None:
+        attached = fixed >= 0
+        lower[attached] = upper[attached] = fixed[attached]
+
+    # A single owner gives the exact constant solution. Only unheated
+    # components without a contact attachment still need transfer.
     rigid = (lower == upper)[labels]
     skin.ids[rigid, 0] = lower[labels[rigid]]
     skin.weights[rigid, 0] = 1
