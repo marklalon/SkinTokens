@@ -1,6 +1,7 @@
 """CPU skinning, including the upload and export contracts. No checkpoint needed."""
 import io
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -11,8 +12,8 @@ from src.rig_package.glb_io import Builder, InputLimits, build_glb, decode_rig_p
 from src.rig_package.info.asset import Asset
 from src.rig_package.parser.glb import GlbParser
 from src.rig_package.skeleton.geometry import Surface
-from src.rig_package.skinning import diffusion, quality
-from src.rig_package.skinning.mesh import build_mesh
+from src.rig_package.skinning import binding, diffusion, quality
+from src.rig_package.skinning.mesh import Components, build_mesh
 from src.server import stages
 from src.server.stages import Candidate, pack
 from src.server.worker import Cancellation, GenerationCancelled
@@ -49,7 +50,7 @@ def context(scene, count=1):
     mesh = GlbParser.asset_from_scene(scene, include_normals=False)
     a = strip()
     candidates = [Candidate(i, a.joints, a.parents, a.joint_names) for i in range(count)]
-    return pack((scene, mesh)), pack(candidates)
+    return pack((scene, mesh, scene, None)), pack(candidates)
 
 
 def export(data, **params):
@@ -103,6 +104,117 @@ def test_only_opposite_boundary_edges_within_one_instance_weld():
         quality.validate(skin, mesh, asset.J)
 
 
+def double_wall(gap=.004, connected=True):
+    asset = strip(100)
+    n = asset.N
+    asset.vertices = np.vstack([asset.vertices, asset.vertices - [0, 0, gap]])
+    # Include a degenerate face to exercise remapping from BVH to solver.
+    asset.faces = np.vstack([[0, 0, 0], asset.faces, asset.faces[:, ::-1] + n])
+    if connected:
+        asset.faces = np.vstack([asset.faces, [0, 100, n], [n, 100, n + 100]])
+    return asset
+
+
+def test_thin_shell_diffuses_across_wall_even_far_from_rim():
+    asset = double_wall()
+    surface = Surface(asset)
+    assert surface.thin_shell
+    n = asset.N // 2
+    mesh = build_mesh(asset, None, check)
+    _, _, heat, _ = skinning.sources(asset, mesh, surface, check)
+    assert not heat[n:].any()  # upper wall occludes every lower heat source
+    skin, stats = skinning.bind(asset, surface, None, check)
+    dense = np.zeros((asset.N, asset.J))
+    np.add.at(dense, (np.arange(asset.N)[:, None], skin.ids), skin.weights)
+    assert stats["fallback_ratio"] == 0
+    assert dense[0, 0] > .9 and dense[99, 2] > .9
+    np.testing.assert_allclose(dense[:n], dense[n:], atol=.05)
+
+
+def test_wall_links_skip_disconnected_parts_and_thick_geometry():
+    assert not Surface(double_wall(gap=.04)).thin_shell
+    asset = double_wall(connected=False)
+    surface = Surface(asset)
+    assert surface.thin_shell
+    mesh = build_mesh(asset, None, check)
+    n = asset.N // 2
+    graph = diffusion.adjacency(mesh, check)
+    labels = np.repeat([0, 1], n)
+    coupled = diffusion.couple_walls(mesh, graph, labels, surface, check)
+    assert (coupled != graph).nnz == 0
+
+
+@pytest.mark.parametrize("scale", [.1, 1., 10.])
+def test_variable_wall_thickness_shares_the_local_solution(scale):
+    asset = double_wall()
+    n = asset.N // 2
+    # The wall widens from 0.3% to 0.8% of the extent along the strip.
+    asset.vertices[n:, 2] = -.011 - .005 * asset.vertices[n:, 0]
+    asset.transform(np.diag([scale, scale, scale, 1.]))
+    surface = Surface(asset)
+    assert surface.thin_shell
+    skin, _ = skinning.bind(asset, surface, None, check)
+    dense = np.zeros((asset.N, asset.J))
+    np.add.at(dense, (np.arange(asset.N)[:, None], skin.ids), skin.weights)
+    np.testing.assert_allclose(dense[:n], dense[n:], atol=.05)
+    assert dense[n, 0] > .9 and dense[-1, 2] > .9
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_wall_spill_fades_only_paired_branches_and_preserves_strong_binding(axis):
+    joints = np.zeros((5, 3))
+    joints[:, axis] = [2, 2.2, 1.8, 2.3, 1.7]
+    parents = np.array([-1, 0, 0, 1, 2])
+    surface = SimpleNamespace(thin_shell=True, axis=axis, center=np.full(3, 2.), scale=2.)
+    points = np.full((5, 3), 2.)
+    points[:, axis] += [-.1, 0, .1, .3, -.1]
+    skin = diffusion.SparseSkin(np.tile([0, 1, 3, 2], (5, 1)),
+                                np.tile([.6, .2, .2, 0.], (5, 1)))
+    skin.weights[-1] = [0, .6, .4, 0]
+    binding.limit_wall_spill(skin, points, joints, parents, surface, check)
+    branch = (skin.weights * np.isin(skin.ids, [1, 3])).sum(1)
+    assert branch[0] == branch[1] == 0
+    assert 0 < branch[2] < branch[3] == pytest.approx(.4)
+    assert branch[-1] == pytest.approx(1.)
+    np.testing.assert_allclose(skin.weights.sum(1), 1)
+    assert np.all(skin.ids[skin.weights > 0] >= 0)
+    # A descendant crossing the symmetry plane breaks the pairing.
+    joints[3, axis] = 1.9
+    assert not binding._mirrored_branches(joints, parents, surface).any()
+
+
+@pytest.mark.parametrize("gap", [.004, .2])
+def test_sheet_contact_recovers_hidden_core_and_blends_only_at_attachment(gap):
+    asset = strip(21)
+    n = asset.N
+    # A long strip covers one segment on the body and extends beyond it.
+    x, y = np.meshgrid(np.arange(-1, 7) * .1, [-.06, -.03])
+    sheet = np.column_stack((x.ravel(), y.ravel(), np.full(x.size, gap)))
+    asset.vertices = np.vstack([asset.vertices, sheet])
+    asset.faces = np.vstack([asset.faces, strip(8).faces + n])
+    mesh = build_mesh(asset, None, check)
+    x = mesh.vertices[:, 0]
+    owners = ((x >= 0) & (x < .35)).astype(int)
+    owners[n:][x[n:] >= .35] = 2
+    heat = ((x < -.15) | (x > .45)).astype(float)
+    heat[n:] = 0
+    distance = np.full(asset.N, .06)
+    parents = np.array([-1, 0, 1, 0])
+    skin, components, _, _ = diffusion.diffuse(mesh, owners, heat, check, Surface(asset),
+                                               parents, distance)
+    assert components.independent[1]
+    assert components.attachment[n] == (gap < .04)
+    binding.transfer(mesh, skin, np.zeros(asset.N, bool), components, owners, distance, 2., check)
+    influence = (skin.weights * np.isin(skin.ids, [1, 2])).sum(1)
+    if gap < .04:
+        assert influence[11] > .5
+        np.testing.assert_allclose(influence[n:n + 5], influence[9:14], atol=.01)
+    else:
+        assert not influence[:n].any()
+    assert influence[n + 7] > .99
+    np.testing.assert_allclose(skin.weights.sum(1), 1, atol=1e-6)
+
+
 @pytest.mark.parametrize("proxy", [False, True])
 def test_parent_segments_leaf_extension_and_batched_top_four(monkeypatch, proxy):
     asset = strip(100, 18)
@@ -142,6 +254,97 @@ def test_no_source_component_interpolates_body_and_far_vertex_binds_locally(monk
     assert skin.ids[-1, 0] == 2 and skin.weights[-1, 0] == 1
 
 
+def test_fur_sheets_follow_body_gradient_despite_incidental_heat():
+    asset = strip(21)
+    n = asset.N
+    # Three adjacent cards over a joint, plus one separate piece higher up.
+    card = np.array([[-.15, 0, 0], [.15, 0, 0], [-.15, .02, 0], [.15, .02, 0]])
+    offsets = np.array([[0, -.04, .001], [0, -.01, .001], [0, .02, .001], [0, 0, .09]])
+    asset.vertices = np.vstack([asset.vertices, (card + offsets[:, None]).reshape(-1, 3)])
+    asset.faces = np.vstack([asset.faces, *[i + np.array([[0, 1, 2], [1, 3, 2]])
+                                             for i in range(n, asset.N, 4)]])
+    mesh = build_mesh(asset, None, check)
+    owners = (mesh.vertices[:, 0] > 0).astype(int)
+    owners[n::4] = [0, 1, 0, 2]
+    heat = np.ones(asset.N)
+    heat[n:] = 0
+    heat[n::4] = 1
+    skin, components, _, _ = diffusion.diffuse(mesh, owners, heat, check)
+    assert skin.ids[n::4, 0].tolist() == [0, 1, 0, 2]
+    assert binding.transfer(mesh, skin, np.zeros(asset.N, bool), components, owners,
+                            np.full(asset.N, .1), 2., check)
+    influence = (skin.weights * (skin.ids == 1)).sum(1)
+    sheets = influence[n:-4].reshape(3, 4)
+    assert skin.ids.max() < asset.J
+    assert np.ptp(sheets, axis=0).max() < .02
+    assert np.all(sheets[:, 1] - sheets[:, 0] > .5)
+    assert np.all(skin.ids[-4:, 0] == 2)
+
+
+@pytest.mark.parametrize("case", ["hidden", "visible", "solid", "single", "detached"])
+def test_card_layers_over_hidden_leaf_keep_root_and_bend_together(case):
+    asset = strip(21)
+    n = asset.N
+    asset.joints[:] = [[-.4, 0, 0], [0, 0, 0], [0, 0, .12]]
+    # Three sheets extend past the projection limit. Only their roots
+    # touch the body, so a whole-card projection would lose the bend.
+    z = np.repeat([.001, .09, .15, .24], 2)
+    card = np.column_stack((np.tile([-.01, .01], 4), np.zeros(8), z))
+    offsets = np.array([[0, -.01, 0], [0, 0, 0], [0, .01, 0]])
+    if case == "detached":
+        offsets[:, 2] += .02
+    asset.vertices = np.vstack([asset.vertices, (card + offsets[:, None]).reshape(-1, 3)])
+    triangles = np.array([[0, 1, 2], [1, 3, 2]])
+    asset.faces = np.vstack([asset.faces, *[i + triangles for k in range(n, asset.N, 8)
+                                             for i in range(k, k + 6, 2)]])
+    mesh = build_mesh(asset, None, check)
+    owners = np.zeros(asset.N, int)
+    owners[n:] = ([1] * 4 + [2] * 4) * 3
+    if case == "single":
+        owners[n + 8:] = 1
+    heat = np.ones(asset.N)
+    heat[n:] = 0
+    heat[n::8] = 1
+    if case == "solid":
+        owners[0] = 2
+        heat[0] = 0
+    if case == "visible":
+        heat[-1] = 1
+    skin, components, _, _ = diffusion.diffuse(mesh, owners, heat, check)
+    assert components.cards.sum() == 3
+    before = skin.weights.copy(), skin.ids.copy()
+    binding.transfer(mesh, skin, np.zeros(asset.N, bool), components, owners,
+                     np.full(asset.N, .03), 2., check, asset, heat)
+    if case != "hidden":
+        np.testing.assert_array_equal(skin.weights, before[0])
+        np.testing.assert_array_equal(skin.ids, before[1])
+        return
+    np.testing.assert_allclose(skin.weights.sum(1), 1, atol=1e-6)
+    assert np.all(skin.ids[n::8, 0] == 0)
+    influence = (skin.weights * (skin.ids == 2)).sum(1)[n:].reshape(3, 4, 2)
+    assert np.all(np.diff(influence, axis=1) > 0)
+    assert np.max(np.ptp(influence, axis=0)) < .01
+    assert np.all(influence[:, -1] > .99)
+
+
+@pytest.mark.parametrize("occluded", [False, True])
+def test_thick_fork_competes_only_for_visible_proximal_side_branch(occluded):
+    heads = np.array([[-.6, 0, 0], [0, 0, 0], [0, .15, 0], [0, .15, -.6],
+                      [.3, 0, 0], [.6, 0, 0]])
+    links = np.array([-1, 0, 1, 2, 1, 4])
+    # Broad trunk, narrow leg and a straight continuation past the fork.
+    samples = np.repeat([[-.3, 0, .2], [0, .19, -.3], [.45, 0, .04]], 3, axis=0)
+    surface = SimpleNamespace(points=samples, scale=2., thin_shell=False, scene=object(),
+                              cast=lambda p, d: (np.full(len(p), .01 if occluded else np.inf), None))
+    points = np.array([[-.12, .2, -.08], [0, .2, -.55], [.31, .18, 0]])
+    distance, ends = binding.nearest_bones(points, heads, links)
+    assert ends.tolist() == [3, 3, 5]
+    binding._fork_sources(heads, links, surface, points, distance, ends, check)
+    assert ends.tolist() == [3 if occluded else 1, 3, 5]
+    if not occluded:
+        assert distance[0] == pytest.approx(np.hypot(.2, .08))
+
+
 def test_failed_factorization_is_visible_and_never_silently_binds_to_root(monkeypatch):
     def singular(*args, **kwargs):
         raise RuntimeError("singular matrix")
@@ -154,6 +357,123 @@ def test_failed_factorization_is_visible_and_never_silently_binds_to_root(monkey
     info = dict(score=85, confidence="high", warnings=[])
     quality.attach(info, stats)
     assert info["confidence"] == "low" and "review_skin" in info["warnings"]
+
+
+def test_parallel_short_leaf_gets_local_influence_without_taking_lower_limb():
+    heads = np.array([[-1., 0., 0.], [0, 0, 0], [1, 0, 0], [.35, .01, 0], [1.5, 0, 0]])
+    parents = np.array([-1, 0, 1, 1, 2])
+    points = np.array([[.25, -.1, 0], [.4, -.1, 0], [.9, -.1, 0], [1.3, -.1, 0]])
+    _, ends = binding.nearest_bones(points, heads, parents)
+    owners = parents[ends]
+    assert owners.tolist() == [1, 1, 1, 2]
+    skin = diffusion.SparseSkin(np.zeros((4, 4), int), np.zeros((4, 4), float))
+    skin.ids[:, 0], skin.weights[:, 0] = owners, 1
+    binding.share_overlapping_tips(skin, points, heads, parents, check)
+    assert skin.ids[:, 0].tolist() == [3, 3, 1, 2]
+    np.testing.assert_allclose(skin.weights.sum(1), 1)
+
+
+def test_hidden_terminal_chain_needs_two_adjacent_sources_on_same_layer():
+    asset = strip(20)
+    n = asset.N
+    asset.vertices = np.vstack([asset.vertices, asset.vertices * .8 + [0, 0, .02]])
+    asset.faces = np.vstack([asset.faces, asset.faces + n])
+    mesh = build_mesh(asset, None, check)
+    components = Components(mesh, diffusion.adjacency(mesh, check))
+    labels = components.labels
+    owners = np.tile((mesh.vertices[:n, 0] > 0).astype(int) + 1, 2)
+    heat = ((labels == 1) & (owners == 1)).astype(float)
+    for supported in (False, True):
+        if supported:
+            heat[labels == 1] = 1
+        binding.recover_sources(mesh, components, owners, heat, np.full(2 * n, .04),
+                                np.array([-1, 0, 1, 0]), 2.)
+        assert np.all((heat[:n] > 0) == supported)
+
+
+def test_long_sheet_surrounding_a_chain_is_not_pinned_to_one_corner():
+    asset = strip(12)
+    n = asset.N
+    asset.vertices = np.vstack([asset.vertices, asset.vertices * .7 + [0, .4, 0]])
+    asset.faces = np.vstack([asset.faces, asset.faces + n])
+    mesh = build_mesh(asset, None, check)
+    heat = np.ones(2 * n)
+    heat[n + 1:] = 0
+    owners = (mesh.vertices[:, 0] > 0).astype(int)
+    skin, _, _, _ = diffusion.diffuse(mesh, owners, heat, check, Surface(asset),
+                                      asset.parents, np.full(2 * n, .08))
+    assert skin.ids[n, 0] == 0 and skin.ids[-1, 0] == 1
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_sheet_with_chain_support_keeps_its_solve_during_body_transfer(offset):
+    asset = strip(21)
+    n = asset.N
+    card = np.array([[-.3, 0, 0], [.3, 0, 0], [-.3, .01, 0], [.3, .01, 0]])
+    offsets = np.array([[0, -.04, .001], [0, -.01, .001], [0, .02, .001]])
+    asset.vertices = np.vstack([asset.vertices, (card + offsets[:, None]).reshape(-1, 3)])
+    asset.faces = np.vstack([asset.faces, *[i + np.array([[0, 1, 2], [1, 3, 2]])
+                                             for i in range(n, asset.N, 4)]])
+    mesh = build_mesh(asset, None, check)
+    # Swap the indices of the two sibling branches. Two sheets span the
+    # two segments of one branch, the last has only an incidental anchor.
+    branch, body = 1 + offset, 2 - offset
+    parents = np.array([-1, 0, 0, branch])
+    owners = np.full(asset.N, body)
+    owners[n:] = [branch, 3, branch, 3] * 2 + [branch] * 4
+    heat = np.ones(asset.N)
+    heat[n:] = 0
+    heat[-1] = 1
+    distance = np.full(asset.N, .03)
+    skin, components, _, _ = diffusion.diffuse(mesh, owners, heat, check, Surface(asset),
+                                               parents, distance)
+    assert components.cards.sum() == 3 and components.independent.sum() == 2
+    assert binding.transfer(mesh, skin, np.zeros(asset.N, bool), components, owners,
+                            distance, 2., check)
+    assert set(skin.ids[n:-4, 0]) == {branch, 3}
+    assert np.all(skin.ids[-4:, 0] == body)
+    np.testing.assert_allclose(skin.weights.sum(1), 1, atol=1e-6)
+
+
+def test_separate_primitive_excluded_from_input_skeleton_and_both_glb_paths():
+    from src.rig_package.glb_io import apply_rig
+    from src.server.geometry import character_scene
+
+    asset = strip()
+    b = Builder()
+    body = {"attributes": {"POSITION": b.accessor(asset.vertices, "VEC3", bounds=True)},
+            "indices": b.accessor(asset.faces.ravel(), "SCALAR", component=5125)}
+    verts = np.array([[1.4, 0, 0], [1.42, 0, 0], [1.4, 1, 0]])
+    prop = {"attributes": {"POSITION": b.accessor(verts, "VEC3", bounds=True)}}
+    b.data.update(meshes=[{"primitives": [prop, body]}], nodes=[{"mesh": 0}],
+                  scenes=[{"nodes": [0]}])
+    out = io.BytesIO()
+    b.write(out)
+    scene = load_scene(out.getvalue())
+    moving, static = character_scene(scene, check)
+    assert moving.vertex_count == asset.N and scene.vertex_count == asset.N + 3
+    assert np.flatnonzero(static).tolist() == [0, 1, 2]
+    mesh = GlbParser.asset_from_scene(moving, include_normals=False)
+    candidates = [Candidate(0, asset.joints, asset.parents, asset.joint_names)]
+    data = pack((scene, mesh, moving, static)), pack(candidates)
+    payload, info = export(data)
+    rig = decode_rig_payload(payload).rig
+    assert info["static_vertices"] == 3
+    assert not rig.weights[:3].any() and np.all(rig.weights[3:].sum(1) == 65535)
+    skeleton, _ = export(data, skeleton_only=True)
+    np.testing.assert_allclose(rig.joints, json.loads(skeleton)["joints"])
+    assert rig.joints[:, 0].max() < 1.4
+    glb, _ = export(data, output="glb")
+    assert build_glb(scene, payload) == glb
+    for binary in (glb, apply_rig(scene, payload, auto_ground=True)):
+        restored = load_scene(binary)
+        assert restored.vertex_count == scene.vertex_count
+        fixed, = [i for i in restored.instances if i.skin is None]
+        np.testing.assert_allclose(fixed.primitives[0].positions, verts + rig.offset)
+        assert set(fixed.primitives[0].json["attributes"]) == {"POSITION"}
+    # Moving the same part close to the body must preserve it in the input.
+    scene.instances[0].primitives[0].positions[:, 0] -= .37
+    assert character_scene(scene, check)[1] is None
 
 
 def test_cancellation_between_joint_groups(monkeypatch):

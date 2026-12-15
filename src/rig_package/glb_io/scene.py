@@ -406,7 +406,7 @@ class SkinnedRig:
             :data:`MAX_INFLUENCES`, ``uint8`` (up to 256 joints) or ``uint16``;
             one row per ``scene.vertices()`` row.
         weights: (N, K) ``uint16`` normalized weights summing to 65535 per row,
-            or ``float32``.
+            or ``float32``. A wholly static primitive has all-zero rows.
     """
     armature_name: str
     joint_names: tuple
@@ -601,6 +601,7 @@ def _write_skinned_glb(scene, filepath, rig: SkinnedRig):
         except np.linalg.LinAlgError:
             normal_m = m3
         mesh = {'primitives': []}
+        static = {'primitives': []}
         if src_meshes[inst.mesh].get('name'):
             mesh['name'] = src_meshes[inst.mesh]['name']
         for prim in inst.primitives:
@@ -619,7 +620,8 @@ def _write_skinned_glb(scene, filepath, rig: SkinnedRig):
                     normals = normals @ normal_m.T
                 attrs['NORMAL'] = _write_attribute(builder, _unit(normals))
             sl = slice(vertex_offset, vertex_offset + n)
-            for s in range(ids_all.shape[1] // 4):
+            moving = weights_all[sl].any()
+            for s in range(ids_all.shape[1] // 4 if moving else 0):
                 cols = slice(4 * s, 4 * s + 4)
                 attrs[f'JOINTS_{s}'] = _write_attribute(builder, ids_all[sl, cols])
                 attrs[f'WEIGHTS_{s}'] = _write_attribute(builder, weights_all[sl, cols],
@@ -628,10 +630,17 @@ def _write_skinned_glb(scene, filepath, rig: SkinnedRig):
             out = {'attributes': attrs}
             indices = prim.faces.reshape(-1, 1).astype(np.uint16 if n <= 65535 else np.uint32)
             out['indices'] = _write_attribute(builder, indices, target=ELEMENT_ARRAY_BUFFER)
-            mesh['primitives'].append(out)
-        meshes.append(mesh)
-        nodes.append({'name': inst.name, 'mesh': len(meshes) - 1, 'skin': 0})
-        scene_nodes.append(len(nodes) - 1)
+            (mesh if moving else static)['primitives'].append(out)
+        for part in (mesh, static):
+            if part['primitives']:
+                node = {'name': inst.name, 'mesh': len(meshes)}
+                if part is mesh:
+                    node['skin'] = 0
+                else:
+                    node['name'] += '_static'
+                meshes.append(part)
+                nodes.append(node)
+                scene_nodes.append(len(nodes) - 1)
     if meshes:
         data['meshes'] = meshes
     data['scenes'] = [{'nodes': scene_nodes}]

@@ -1,8 +1,257 @@
 """Bone heat sources and transfer to detached or unreferenced geometry."""
 import numpy as np
+from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
 
+from ..skin_interp import select_top_k
 from ..skeleton.geometry import nearest_bones, norm, unit
+
+
+def _smoothstep(t):
+    t = t.clip(0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def _merge(ids, weights):
+    """Sum duplicate influences and retain the heaviest four."""
+    for i in range(1, ids.shape[1]):
+        same = ids[:, :i] == ids[:, i:i + 1]
+        rows = np.flatnonzero(same.any(1))
+        weights[rows, same[rows].argmax(1)] += weights[rows, i]
+        weights[rows, i] = 0
+    order = np.argsort(-weights, axis=1, kind="stable")[:, :4]
+    return np.take_along_axis(ids, order, axis=1), np.take_along_axis(weights, order, axis=1)
+
+
+def _mirrored_branches(joints, parents, surface):
+    """Map a lateral subtree to its first joint off the symmetry plane."""
+    axis = surface.axis
+    offset = joints[:, axis] - surface.center[axis]
+    degree = np.bincount(parents[1:], minlength=len(parents))
+    lo, hi = offset.copy(), offset.copy()
+    for j in range(len(parents) - 1, 0, -1):
+        parent = parents[j]
+        lo[parent] = min(lo[parent], lo[j])
+        hi[parent] = max(hi[parent], hi[j])
+    # Do not cut a chain that actually crosses the plane, or a lone limb.
+    lateral = (degree > 0) & (abs(offset) > .015 * surface.scale) & ((lo > 0) | (hi < 0))
+    branch = np.zeros(len(parents), np.int32)
+    for fork in np.flatnonzero((degree >= 2) & (abs(offset) < .01 * surface.scale)):
+        children = np.flatnonzero((parents == fork) & lateral)
+        if len(children) < 2:
+            continue
+        reflected = joints[children].copy()
+        reflected[:, axis] -= 2 * offset[children]
+        gap = norm(reflected[:, None] - joints[children])
+        nearest = gap.argmin(1)
+        rows = np.arange(len(children))
+        paired = ((nearest[nearest] == rows)
+                  & (gap[rows, nearest] < .35 * abs(offset[children])))
+        branch[children[paired]] = children[paired]
+    for j, parent in enumerate(parents[1:], 1):
+        if branch[parent]:
+            branch[j] = branch[parent]
+    return branch
+
+
+def limit_wall_spill(skin, points, joints, parents, surface, check):
+    """Fade weak, cross-plane diffusion on coupled hollow surfaces."""
+    if not surface.thin_shell or surface.axis is None:
+        return
+    branch = _mirrored_branches(joints, parents, surface)
+    if not branch.any():
+        return
+    axis = surface.axis
+    center = surface.center[axis]
+    width = 1.25 * (joints[:, axis] - center)
+    width[0] = 1  # index 0 denotes an unpaired influence
+    for start in range(0, len(skin), 16384):
+        check()
+        block = slice(start, start + 16384)
+        ids, w = skin.ids[block], skin.weights[block]
+        roots = branch[ids]
+        side = (points[block, axis, None] - center) / width[roots]
+        rows = np.flatnonzero(((roots != 0) & (side < 1) & (w > 0)).any(1))
+        if not len(rows):
+            continue
+        ids, w, roots = ids[rows], w[rows], roots[rows]
+        # Preserve a firmly bound extremity even where it touches the
+        # plane. Transfer only the diffuse part to the shared fork.
+        same = roots[:, :, None] == roots[:, None, :]
+        mass = (same * w[:, None, :]).sum(2)
+        fade = (1 - _smoothstep(side[rows])) * (1 - _smoothstep(2 * mass - 1))
+        moved = np.where(roots != 0, w * fade, 0)
+        targets = np.where(roots != 0, parents[roots], 0)
+        new_ids, top = _merge(np.column_stack((ids, targets)), np.column_stack((w - moved, moved)))
+        skin.ids[start + rows] = new_ids
+        skin.weights[start + rows] = top / top.sum(1)[:, None]
+
+
+def _fork_sources(heads, links, surface, points, distance, ends, check):
+    """Let a thick trunk compete for skin near the base of its branches."""
+    if surface.thin_shell:
+        return
+    forks = np.bincount(links[1:], minlength=len(heads)) >= 2
+    forks[0] = False  # no incoming segment
+    if not forks.any():
+        return
+    # A few nearby area samples estimate clearance at the segment midpoint.
+    # Ignore thin segments where sample spacing can dominate the estimate.
+    parent = links.clip(min=0)
+    mid = (heads + heads[parent]) * .5
+    radius = cKDTree(surface.points).query(mid, k=3)[0][:, -1].clip(max=.125 * surface.scale)
+    floor = .055 * surface.scale
+    forks &= (radius > floor) & (norm(heads - heads[parent]) > 0)
+    if not forks.any():
+        return
+    # Protect the continuation of the trunk and the connector at the
+    # fork itself. Only consider side branches within three generations.
+    direction = unit(heads - heads[parent])
+    side = forks[parent] & ((direction * direction[parent]).sum(1) < .5)
+    for start in range(0, len(points), 32768):
+        check()
+        block = slice(start, start + 32768)
+        nearest = ends[block]
+        width = np.maximum(radius[nearest], floor)
+        best = distance[block].copy()
+        child = links[nearest]
+        for _ in range(3):
+            ancestor = parent[child]
+            rows = np.flatnonzero(side[child] & (radius[ancestor] > width))
+            child = ancestor
+            if not len(rows):
+                continue
+            joint = ancestor[rows]
+            a = heads[links[joint]]
+            delta = heads[joint] - a
+            rel = points[start + rows] - a
+            t = ((rel * delta).sum(1) / (delta * delta).sum(1)).clip(0, 1)
+            offset = t[:, None] * delta - rel
+            gap = norm(offset)
+            score = gap / np.minimum(3., (radius[joint] / width[rows]) ** 2)
+            take = (gap < 2 * radius[joint]) & (score < best[rows])
+            # A limb separated from the trunk by an air gap keeps its
+            # nearest source. Never promote an occluded trunk segment.
+            if take.any() and surface.scene is not None:
+                eps = surface.scale * 1e-5
+                ray = unit(offset[take])
+                hit, _ = surface.cast(points[start + rows[take]] + eps * ray, ray)
+                take[take] = hit >= gap[take] - 2 * eps
+            best[rows[take]] = score[take]
+            ends[start + rows[take]] = joint[take]
+            distance[start + rows[take]] = gap[take]
+
+
+def share_overlapping_tips(skin, points, joints, parents, check):
+    """Partition existing limb weights along an overlapping helper bone."""
+    delta = joints - joints[parents]
+    length = norm(delta)
+    direction = unit(delta)
+    degree = np.bincount(parents[1:], minlength=len(joints))
+    for leaf in np.flatnonzero(degree == 0):
+        # A short leaf nearly inside a longer sibling loses almost every
+        # nearest-segment contest. Constrain the split to an unambiguous pair.
+        parent = parents[leaf]
+        if parent == 0 or degree[parent] != 2 or not length[leaf]:
+            continue
+        sibling, = np.flatnonzero((parents == parent) & (np.arange(len(joints)) != leaf))
+        if (not degree[sibling] or length[sibling] <= 1.65 * length[leaf]
+                or direction[sibling] @ direction[leaf] <= .96):
+            continue
+        # Split after diffusion so the helper cannot displace sources on
+        # other limbs. Fade smoothly both along the bone and away from it.
+        check()
+        rows, slot = np.nonzero((skin.ids == parent) & (skin.weights > 0))
+        for start in range(0, len(rows), 32768):
+            check()
+            block = slice(start, start + 32768)
+            r, col = rows[block], slot[block]
+            rel = (points[r] - joints[leaf]) / length[leaf]
+            t = np.minimum(1.2 - .85 * np.abs(rel @ direction[leaf]), 2 - norm(rel))
+            share = _smoothstep(t)
+            amount = skin.weights[r, col] * share
+            ids, weights = skin.ids[r], skin.weights[r]
+            # Merge a pre-existing tip influence, then keep the four largest.
+            same = ids == leaf
+            amount += (weights * same).sum(1)
+            weights[same] = 0
+            weights[np.arange(len(r)), col] *= 1 - share
+            weights = np.column_stack((weights, amount))
+            ids = np.column_stack((ids, np.full(len(r), leaf)))
+            order = np.argsort(-weights, axis=1, kind="stable")[:, :4]
+            skin.ids[r] = np.take_along_axis(ids, order, axis=1)
+            top = np.take_along_axis(weights, order, axis=1)
+            skin.weights[r] = top / top.sum(1)[:, None]
+
+
+def _hidden_card_tips(points, joints, parents, components, cards, owners, heat):
+    """Find attached layers that hide a leaf with no other surface support."""
+    labels = components.labels
+    degree = np.bincount(parents[1:], minlength=len(joints))
+    hidden = (degree == 0) & (degree[parents] == 1)
+    # Visible constraints or support on a solid surface take precedence.
+    hidden[owners[(heat > 0) | ~cards[labels]]] = False
+    if not hidden[owners].any():
+        return
+    # Reject cards spanning competing tips. Require multiple layers that
+    # pass near the pivot and mostly follow the same two segments.
+    tips = np.flatnonzero(cards[labels] & (degree[owners] == 0))
+    first = np.full(len(cards), len(joints), np.int32)
+    last = np.full(len(cards), -1, np.int32)
+    np.minimum.at(first, labels[tips], owners[tips])
+    np.maximum.at(last, labels[tips], owners[tips])
+    unique = (first == last) & hidden[last]
+    rows = np.flatnonzero(unique[labels])
+    leaf = last[labels[rows]]
+    parent = parents[leaf]
+    along = (owners[rows] == leaf) | (owners[rows] == parent)
+    votes = np.bincount(labels[rows[along]], minlength=len(cards))
+    length = norm(joints - joints[parents])
+    close = norm(points[rows] - joints[leaf]) < .5 * length[leaf]
+    supported = votes >= .7 * components.size
+    anchors = rows[close & (owners[rows] == parent)]
+    supported &= np.bincount(labels[anchors], minlength=len(cards)) > 0
+    parts = np.flatnonzero(supported)
+    layers = np.bincount(last[parts], minlength=len(joints))
+    parts = parts[layers[last[parts]] >= 2]
+    if not len(parts):
+        return
+    result = np.full(len(cards), -1, np.int32)
+    result[parts] = last[parts]
+    return result
+
+
+def _bind_card_tips(skin, points, joints, parents, labels, owners, tips, check):
+    # Use one axial profile across layers, independent of tessellation.
+    # Preserve the projected attachment, blend to the incoming segment,
+    # then transfer smoothly to the leaf past its pivot.
+    rows = np.flatnonzero(tips[labels] >= 0)
+    leaf = tips[labels[rows]]
+    rows = rows[(owners[rows] == leaf) | (owners[rows] == parents[leaf])]
+    delta = joints - joints[parents]
+    length = norm(delta)
+    for start in range(0, len(rows), 16384):
+        check()
+        r = rows[start:start + 16384]
+        tip = tips[labels[r]]
+        base = parents[tip]
+        axis = delta[tip] / length[tip, None]
+        rel = (points[r] - joints[base]) / length[tip, None]
+        t = (rel * axis).sum(1)
+        radial = norm(rel - t[:, None] * axis)
+        blend = _smoothstep(t / 1.4) * _smoothstep(2 * (1 - radial))
+        share = _smoothstep((t - .25) / 1.75)
+        ids, top = _merge(np.column_stack((skin.ids[r], base, tip)),
+                          np.column_stack((skin.weights[r] * (1 - blend[:, None]),
+                                           blend * (1 - share), blend * share)))
+        skin.ids[r] = ids
+        skin.weights[r] = top / top.sum(1)[:, None]
+
+
+def _heat(mesh, distance, scale):
+    mass = np.bincount(mesh.faces.ravel(), weights=mesh.area.repeat(3) / 3,
+                       minlength=len(mesh.vertices))
+    return np.minimum(50., 4 * mass / (distance**2 + (scale * 1e-5)**2))
 
 
 def sources(asset, mesh, surface, check):
@@ -14,13 +263,12 @@ def sources(asset, mesh, surface, check):
     heads, links = np.vstack((joints, tips)), np.r_[parents, leaves]
     points = mesh.vertices
     distance, ends = nearest_bones(points, heads, links, check)
+    _fork_sources(heads, links, surface, points, distance, ends, check)
     owners = links[ends]
-    mass = np.bincount(mesh.faces.ravel(), weights=mesh.area.repeat(3) / 3,
-                       minlength=len(points))
     # Integrated heat scales with local surface area, so increasing the
     # tessellation doesn't make joint transitions sharper.
     eps = surface.scale * 1e-5
-    heat = np.minimum(50., 4 * mass / (distance**2 + eps**2))
+    heat = _heat(mesh, distance, surface.scale)
     for start in range(0, len(points), 32768):
         check()
         s = slice(start, start + 32768)
@@ -36,6 +284,92 @@ def sources(asset, mesh, surface, check):
     reach = np.zeros(len(joints))
     np.maximum.at(reach, links[1:], norm(heads[1:] - heads[links[1:]]))
     return owners, distance, heat, reach
+
+
+def _sheet_attachment(mesh, components, owners, rows, roots, parents, local, scale):
+    """Find a hidden solid core under long sheets at a branch junction."""
+    labels = components.labels
+    # Include the incoming segment so the skin can fade back into the
+    # body. Never borrow evidence from sheets over a different segment.
+    base = np.full(len(components.size), -1, np.int32)
+    base[labels[rows]] = roots
+    branch = base[labels]
+    samples = np.flatnonzero((branch > 0) & ((owners == branch) | (owners == parents[branch])))
+    body = np.flatnonzero(local)
+    if not len(samples) or not len(body):
+        return body[:0]
+    points = mesh.vertices
+    gap, idx = cKDTree(points[samples]).query(points[body])
+    nearest = samples[idx]
+    match = (gap < .02 * scale) & (owners[body] == owners[nearest])
+    # A parent-only contact cannot establish support for a hidden child.
+    supported = np.unique(owners[body[match & (owners[body] == branch[nearest])]])
+    components.attachment[samples] = np.isin(branch[samples], supported)
+    return body[match & components.attachment[nearest]]
+
+
+def recover_sources(mesh, components, owners, heat, distance, parents, scale):
+    """Restore local constraints where layers hide an entire terminal chain."""
+    labels, size = components.labels, components.size
+    if len(size) < 2:
+        return
+    body = labels == components.area.argmax()
+    degree = np.bincount(parents[1:], minlength=len(parents))
+    # Index unbranched chains by the first joint after a fork.
+    chain = np.arange(len(parents))
+    for j, parent in enumerate(parents[1:], 1):
+        if degree[parent] == 1:
+            chain[j] = chain[parent]
+    terminal = ~np.isin(chain, chain[degree > 1])
+    near = distance < .055 * scale
+    local = body & near
+    total = np.bincount(owners[local], minlength=len(parents))
+    seen = np.bincount(owners[local & (heat > 0)], minlength=len(parents))
+    blocked = terminal & (total >= 8) & (seen < .05 * total)
+    # Require two successive blocked joints visible together on a secondary
+    # component. Isolated occlusions and regular limb contacts stay blocked.
+    rows = np.flatnonzero(~body & near & (heat > 0) & blocked[owners])
+    restore = np.zeros(len(labels), bool)
+    if len(rows):
+        key = labels[rows].astype(np.int64) * len(parents)
+        parent = parents[owners[rows]]
+        paired = (parent >= 0) & np.isin(key + parent, key + owners[rows])
+        supported = np.unique(chain[owners[rows[paired]]])
+        restore = local & blocked[owners] & np.isin(chain[owners], supported)
+
+    # Long open sheets may surround a chain far beyond the solid surface.
+    # A single visible corner must not rigidly pin the entire sheet.
+    if components.sheets.any():
+        rows = np.flatnonzero(components.sheets[labels])
+        lo = np.full((len(size), 3), np.inf)
+        hi = -lo
+        np.minimum.at(lo, labels[rows], mesh.vertices[rows])
+        np.maximum.at(hi, labels[rows], mesh.vertices[rows])
+        visible = np.bincount(labels[heat > 0], minlength=len(size))
+        long = ((hi - lo).max(1) > .15 * scale) & (visible < .5 * size)
+        rows = rows[long[labels[rows]] & terminal[owners[rows]]]
+        if len(rows):
+            keys = labels[rows].astype(np.int64) * len(parents) + chain[owners[rows]]
+            _, inverse, votes = np.unique(keys, return_inverse=True, return_counts=True)
+            first = np.full(len(votes), len(parents))
+            last = np.zeros(len(votes))
+            np.minimum.at(first, inverse, owners[rows])
+            np.maximum.at(last, inverse, owners[rows])
+            take = (votes[inverse] >= .7 * size[labels[rows]]) & (last[inverse] > first[inverse])
+            restore[rows[take]] = True
+            # These sheets span several segments on a single chain. Keep
+            # their solve even if they also pass close to another surface.
+            components.independent[labels[rows[take]]] = True
+            # A short underlying stump may touch just the first segment,
+            # so it cannot pass the two-consecutive-joint test above.
+            roots = chain[owners[rows]]
+            hidden = take & blocked[roots] & (roots > 0)
+            if hidden.any():
+                core = _sheet_attachment(mesh, components, owners, rows[hidden], roots[hidden],
+                                         parents, local, scale)
+                restore[core] = True
+    if restore.any():
+        heat[restore] = _heat(mesh, distance, scale)[restore]
 
 
 def prune(skin, points, joints, distance, reach, scale):
@@ -64,51 +398,105 @@ def _interpolate(points, mesh, faces, tree, skin):
     bary = np.nan_to_num(bary, nan=0., posinf=0., neginf=0.).clip(0, 1)
     ids = skin.ids[tri].reshape(-1, 12)
     weights = (skin.weights[tri] * bary[:, :, None]).reshape(-1, 12)
-    for i in range(1, 12):
-        same = ids[:, :i] == ids[:, i:i + 1]
-        rows = np.flatnonzero(same.any(1))
-        weights[rows, same[rows].argmax(1)] += weights[rows, i]
-        weights[rows, i] = 0
-    order = np.argsort(-weights, axis=1, kind="stable")[:, :4]
-    return (np.take_along_axis(ids, order, axis=1), np.take_along_axis(weights, order, axis=1),
-            dist.min(1))
+    ids, weights = _merge(ids, weights)
+    return ids, weights, dist.min(1), tri[:, 0]
 
 
-def transfer(mesh, skin, missing, labels, owners, distance, scale, check):
-    """Prefer nearby body weights. Otherwise bind to the closest segment."""
-    rows = np.flatnonzero(missing)
+def _smooth_cards(skin, faces, gaps, scale, check):
+    """Relax projected tips within each sheet, keeping contact points anchored."""
+    nodes, inverse = np.unique(faces.ravel(), return_inverse=True)
+    tri = inverse.reshape(-1, 3)
+    edges = csr_matrix((np.ones(tri.size, np.float32), (tri.ravel(), tri[:, [1, 2, 0]].ravel())),
+                       shape=(len(nodes), len(nodes)))
+    graph = edges + edges.T
+    graph.setdiag(1)
+    graph.data.fill(1)
+    graph = graph.multiply(1 / graph.sum(1)).tocsr()
+    ids = skin.ids[nodes]
+    source = csr_matrix((skin.weights[nodes].ravel(), (np.arange(len(nodes)).repeat(4), ids.ravel())),
+                        shape=(len(nodes), max(4, int(ids.max()) + 1)))
+    blend = np.clip(gaps[nodes] / (.02 * scale), 0, 1).astype(np.float32)[:, None]
+    weights = source
+    anchors = source.multiply(1 - blend)
+    for _ in range(3):
+        check()
+        weights = anchors + (graph @ weights).multiply(blend)
+    for start in range(0, len(nodes), 4096):
+        check()
+        block = slice(start, start + 4096)
+        ids, w = select_top_k(weights[block].toarray(), 4)
+        # Padding columns may exceed the joint count on short skeletons.
+        skin.ids[nodes[block]] = np.where(w > 0, ids, 0)
+        skin.weights[nodes[block]] = w / w.sum(1)[:, None]
+
+
+def transfer(mesh, skin, missing, components, owners, distance, scale, check, asset=None, heat=None):
+    """Attach nearby sheets and fill missing rows. Return whether weights changed."""
+    labels, parts, size = components.labels, components.parts, components.size
+    cards = components.cards & ~components.independent
+    attached = components.attachment & ~missing
+    rows = np.flatnonzero(missing | cards[labels] | attached)
     if not len(rows):
-        return
-    skin.ids[rows] = 0
-    skin.ids[rows, 0] = owners[rows]
-    skin.weights[rows] = (1, 0, 0, 0)
-    solved = ~missing[mesh.faces].any(1)
-    # Small decorations and hair cards may have a single accidental source.
-    # Prefer the underlying body to transferring those rigid weights to
-    # adjacent decorations.
-    parts = labels[mesh.faces[:, 0]]
+        return False
+    skin.ids[missing] = 0
+    skin.ids[missing, 0] = owners[missing]
+    skin.weights[missing] = (1, 0, 0, 0)
+    # A self-supported sheet is never a donor. Only its attachment can
+    # blend with the underlying solved surface.
+    donors = ~(components.cards | components.independent)
+    solved = ~missing[mesh.faces].any(1) & donors[parts]
     area = np.bincount(parts, weights=mesh.area * solved)
     faces = mesh.faces[solved & (area[parts] >= .005 * area.max())]
     if not len(faces):
-        return
+        return bool(missing.any())
     tree = cKDTree(mesh.vertices[faces].mean(1))
     gaps = np.full(len(skin), np.inf)
+    projected = skin.take(rows)
+    body = components.area.argmax()
     for start in range(0, len(rows), 4096):
         check()
         block = rows[start:start + 4096]
-        ids, weights, gap = _interpolate(mesh.vertices[block], mesh, faces, tree, skin)
+        ids, weights, gap, donor = _interpolate(mesh.vertices[block], mesh, faces, tree, skin)
         total = weights.sum(1)
-        local = (gap <= np.minimum(distance[block] + .01 * scale, .08 * scale)) & (total > 1e-8)
+        local = (gap <= .08 * scale) & (total > 1e-8)
+        local &= ~attached[block] | (labels[donor] == body)
         gaps[block[local]] = gap[local]
-        skin.ids[block[local]] = ids[local]
-        skin.weights[block[local]] = weights[local] / total[local, None]
+        projected.ids[start:start + len(block)] = ids
+        projected.weights[start:start + len(block)] = weights / np.maximum(total[:, None], 1e-8)
 
-    # On a tiny detached piece, use the attachment point for the entire
-    # piece. Sampling each tip independently can stretch a hair card across
-    # several joints. Leave larger or partly solved components alone.
-    size = np.bincount(labels)
-    small = (size <= 32) & (size == np.bincount(labels[rows], minlength=len(size)))
-    candidates = rows[small[labels[rows]] & np.isfinite(gaps[rows])]
+    # Require contact at the base. Only a supported hidden tip can bend
+    # independently beyond the range of a valid body projection.
+    nearest = np.full(len(size), np.inf)
+    np.minimum.at(nearest, labels[rows], gaps[rows])
+    cards &= nearest < .0075 * scale
+    tips = None
+    if asset is not None and heat is not None and cards.any():
+        tips = _hidden_card_tips(mesh.vertices, asset.joints, asset.parents, components,
+                                 cards, owners, heat)
+    outside = labels[rows[~np.isfinite(gaps[rows])]]
+    cards[outside] = False if tips is None else tips[outside] >= 0
+    local = cards[labels[rows]] & np.isfinite(gaps[rows])
+    local |= missing[rows] & (gaps[rows] <= distance[rows] + .01 * scale)
+    skin.ids[rows[local]] = projected.ids[local]
+    skin.weights[rows[local]] = projected.weights[local]
+    contacts = np.flatnonzero(attached[rows] & (gaps[rows] < .035 * scale))
+    for start in range(0, len(contacts), 4096):
+        check()
+        a = contacts[start:start + 4096]
+        r = rows[a]
+        keep = _smoothstep((gaps[r, None] / scale - .005) / .03)
+        ids, top = _merge(np.column_stack((skin.ids[r], projected.ids[a])),
+                          np.column_stack((keep * skin.weights[r], (1 - keep) * projected.weights[a])))
+        skin.ids[r] = ids
+        skin.weights[r] = top / top.sum(1)[:, None]
+    if cards.any():
+        _smooth_cards(skin, mesh.faces[cards[parts]], gaps, scale, check)
+    if tips is not None:
+        _bind_card_tips(skin, mesh.vertices, asset.joints, asset.parents, labels, owners, tips, check)
+
+    # Keep tiny, fully unheated decorations rigid at the nearest attachment.
+    small = ~cards & (size <= 32) & (size == np.bincount(labels[missing], minlength=len(size)))
+    candidates = rows[small[labels[rows]] & local]
     anchors = np.full(len(size), -1, np.int32)
     candidates = candidates[np.argsort(gaps[candidates])]
     _, first = np.unique(labels[candidates], return_index=True)
@@ -120,3 +508,4 @@ def transfer(mesh, skin, missing, labels, owners, distance, scale, check):
     rigid = attached[extent[labels[attached]] < .05 * scale]
     skin.ids[rigid] = skin.ids[anchors[labels[rigid]]]
     skin.weights[rigid] = skin.weights[anchors[labels[rigid]]]
+    return bool(missing.any() or cards.any() or len(contacts))

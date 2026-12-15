@@ -10,14 +10,15 @@
 //   scene.add(gltf.scene);
 //
 // The meshes keep their materials, UVs and everything else GLTFLoader loaded;
-// each triangle mesh becomes a THREE.SkinnedMesh bound to the new skeleton. The
+// moving triangle meshes become THREE.SkinnedMesh objects, detached props
+// remain ordinary meshes without joint or weight attributes. The
 // model keeps the file's own placement, like the Python client's apply_rig
 // (pass { ground: true } to stand it on the ground plane like the server's GLB).
 //
 // Payload format: src/rig_package/glb_io/rig_payload.py (and the README).
 // Requires three r150+ and DecompressionStream (all current browsers, Node 18+).
 
-import { Bone, BufferAttribute, Group, Matrix4, Skeleton, SkinnedMesh } from 'three';
+import { Bone, BufferAttribute, Group, Matrix4, Mesh, Skeleton, SkinnedMesh } from 'three';
 
 const MAGIC = 0x47525254; // "TRRG", little-endian
 const VERSION = 1;
@@ -86,6 +87,22 @@ export async function decodeRigPayload(data) {
   const jointIndices = typedArray(raw, header.joint_indices, INDEX_TYPES, 'joint_indices', count);
   const jointWeights = typedArray(raw, header.joint_weights, WEIGHT_TYPES, 'joint_weights', count);
   for (let i = 0; i < count; i++) if (jointIndices[i] >= J) fail('joint index out of range');
+  if (header.static_ranges !== undefined) {
+    const ranges = header.static_ranges;
+    if (!Array.isArray(ranges)) fail('static_ranges must be a list');
+    let row = 0, index = 0;
+    for (const entry of header.layout) {
+      for (const { vertex_count: n } of entry.primitives) {
+        const range = ranges[index];
+        if (Array.isArray(range) && range.length === 2 && range[0] === row && range[1] === n) {
+          jointWeights.fill(0, row * header.influences, (row + n) * header.influences);
+          index++;
+        }
+        row += n;
+      }
+    }
+    if (row !== header.vertex_count || index !== ranges.length) fail('invalid static_ranges');
+  }
   return { header, jointIndices, jointWeights };
 }
 
@@ -143,6 +160,12 @@ export async function applyRigPayload(gltf, rig, { ground = false } = {}) {
   const shift = sceneWorld.clone()
     .multiply(new Matrix4().makeTranslation(offset[0], offset[1], offset[2]))
     .multiply(sceneWorld.clone().invert());
+  // Replacing a static ancestor updates its descendants' world matrices.
+  // Capture each placement first so every target receives the shift once.
+  for (const target of targets) {
+    const placed = target.entry.skinned_input ? sceneWorld : target.mesh.matrixWorld;
+    target.placement = shift.clone().multiply(placed);
+  }
 
   // Bones: joint heads are in the glTF scene's world space, as is gltf.scene's content.
   const armature = new Group();
@@ -162,7 +185,7 @@ export async function applyRigPayload(gltf, rig, { ground = false } = {}) {
   const seenGeometry = new Set();
   const meshes = [];
   let row = 0;
-  for (const { entry, prim, mesh } of targets) {
+  for (const { entry, prim, mesh, placement } of targets) {
     let geometry = mesh.geometry;
     if (geometry.attributes.position.count !== prim.vertex_count) {
       throw new Error(`rig payload does not match this file (node ${entry.node} primitive ${prim.index}: ` +
@@ -173,10 +196,26 @@ export async function applyRigPayload(gltf, rig, { ground = false } = {}) {
     seenGeometry.add(geometry);
     const start = row * K;
     const end = (row + prim.vertex_count) * K;
+    row += prim.vertex_count;
+    if (!jointWeights.subarray(start, end).some(Boolean)) {
+      // Static primitives share the scene placement, never a bone transform.
+      geometry.deleteAttribute('skinIndex');
+      geometry.deleteAttribute('skinWeight');
+      const fixed = new Mesh(geometry, mesh.material);
+      fixed.name = mesh.name;
+      fixed.userData = mesh.userData;
+      const parent = mesh.parent;
+      fixed.matrix.copy(parent.matrixWorld).invert().multiply(placement);
+      fixed.matrixAutoUpdate = false;
+      parent.add(fixed);
+      parent.remove(mesh);
+      for (const child of [...mesh.children]) fixed.add(child);
+      fixed.updateMatrixWorld(true);
+      continue;
+    }
     geometry.setAttribute('skinIndex', new BufferAttribute(jointIndices.slice(start, end), 4));
     geometry.setAttribute('skinWeight', new BufferAttribute(jointWeights.slice(start, end), 4,
       header.joint_weights.normalized));
-    row += prim.vertex_count;
 
     const skinned = new SkinnedMesh(geometry, mesh.material);
     skinned.name = mesh.name;
@@ -189,12 +228,7 @@ export async function applyRigPayload(gltf, rig, { ground = false } = {}) {
     parent.remove(mesh);
     for (const child of [...mesh.children]) skinned.add(child);
     skinned.updateMatrixWorld(true);
-    // The server skinned the vertices as placed in the scene (a node that was
-    // skinned in the input: as stored, in the scene's space), then shifted
-    // them with the joints.
-    const placed = entry.skinned_input ? sceneWorld : skinned.matrixWorld;
-    const bindMatrix = shift.clone().multiply(placed);
-    skinned.bind(skeleton, bindMatrix);
+    skinned.bind(skeleton, placement);
     meshes.push(skinned);
   }
   if (row !== header.vertex_count) throw new Error('rig payload: layout does not cover vertex_count');

@@ -25,6 +25,7 @@ The JSON::
      "joint_heads": [J [x, y, z]],     # bind pose, glTF world space (Y-up), before
      "ground_offset": [x, y, z],       # this shift of meshes and joints together
      "vertex_count": N, "influences": K,             # K a multiple of 4 (4)
+     "static_ranges": [[first_row, count], ...],    # optional, whole primitives
      "joint_indices": {"byte_offset", "byte_length", "component_type": "uint8"|"uint16"},
      "joint_weights": {"byte_offset", "byte_length", "component_type": "uint16"|"float32",
                        "normalized": bool},          # uint16 rows sum to 65535
@@ -39,7 +40,8 @@ triangle primitives (``index`` in the glTF mesh; points, lines and primitives
 without faces are left out) in order, the primitive's vertices in accessor
 order. A mesh used by several nodes appears once per node. ``skinned_input``
 nodes had a skin in the input, so their vertices are used as stored, not moved
-by the node transform.
+by the node transform. Static ranges override the corresponding normalized
+placeholder rows. Decoders clear them and exporters omit the skin entirely.
 """
 from __future__ import annotations
 
@@ -95,6 +97,19 @@ def encode_rig_payload(scene: Scene, rig: SkinnedRig, *, compress: bool = True, 
     rig.validate(scene.vertex_count)
     ids = np.ascontiguousarray(rig.ids, dtype=rig.ids.dtype.newbyteorder('<'))
     weights = np.ascontiguousarray(rig.weights, dtype=rig.weights.dtype.newbyteorder('<'))
+    static_ranges = []
+    row = 0
+    for inst in scene.instances:
+        for prim in inst.primitives:
+            count = len(prim.positions)
+            if not weights[row:row + count].any():
+                if not static_ranges:
+                    weights = weights.copy()
+                static_ranges.append([row, count])
+                # Older readers expect normalized rows. Let them fall back
+                # to the root instead of collapsing vertices to the origin.
+                weights[row:row + count, 0] = 65535 if rig.normalized_weights else 1
+            row += count
     ids_bytes = ids.tobytes()
     weights_offset = len(ids_bytes) + (-len(ids_bytes) % 4)
     raw = ids_bytes + bytes(weights_offset - len(ids_bytes)) + weights.tobytes()
@@ -119,6 +134,8 @@ def encode_rig_payload(scene: Scene, rig: SkinnedRig, *, compress: bool = True, 
                 'byte_length': len(raw), 'stored_byte_length': len(stored)},
         'layout': scene_layout(scene),
     }
+    if static_ranges:
+        header['static_ranges'] = static_ranges
     text = json.dumps(header, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
     text += b' ' * (-len(text) % 4)
     stored += bytes(-len(stored) % 4)
@@ -228,10 +245,24 @@ def decode_rig_payload(data: bytes) -> RigPayload:
 
     layout = header.get('layout')
     _require(isinstance(layout, list), 'layout must be a list')
+    weights = weights.astype(weights.dtype.newbyteorder('='))
+    ranges = header.get('static_ranges', [])
+    _require(isinstance(ranges, list), 'static_ranges must be a list')
+    if ranges:
+        row = index = 0
+        for entry in layout:
+            _require(isinstance(entry, dict) and isinstance(entry.get('primitives'), list), 'layout')
+            for prim in entry['primitives']:
+                _require(isinstance(prim, dict), 'layout primitive')
+                n = _int(prim.get('vertex_count'), 'primitive vertex_count', 1, N)
+                if index < len(ranges) and ranges[index] == [row, n]:
+                    weights[row:row + n] = 0
+                    index += 1
+                row += n
+        _require(row == N and index == len(ranges), 'static_ranges must match complete primitives')
     rig = SkinnedRig(armature_name=armature_name, joint_names=tuple(names),
                      parents=np.array(parents, dtype=np.int64), joints=heads, offset=offset,
-                     ids=ids.astype(ids.dtype.newbyteorder('=')),
-                     weights=weights.astype(weights.dtype.newbyteorder('=')))
+                     ids=ids.astype(ids.dtype.newbyteorder('=')), weights=weights)
     try:
         rig.validate(N)
     except ValueError as exc:
@@ -432,23 +463,56 @@ def _apply_rig(scene, document, rig: SkinnedRig, auto_ground: bool = False) -> b
         node = nodes[inst.node]
         mesh_index = inst.mesh
         if mesh_index in used_meshes:
-            data['meshes'].append(copy.deepcopy(data['meshes'][inst.mesh]))
+            data['meshes'].append(copy.deepcopy(document.data['meshes'][inst.mesh]))
             mesh_index = len(data['meshes']) - 1
             node['mesh'] = mesh_index
         used_meshes.add(inst.mesh)
-        node['skin'] = skin_for(inst.world)
-
         # This node's rows, per primitive index, and its rigged vertices.
         rows = {}
+        static = set()
         for prim in inst.primitives:
             n = len(prim.positions)
             rows[prim.index] = slice(row, row + n)
+            if not rig.weights[row:row + n].any():
+                static.add(prim.index)
             row += n
-        rigged = np.concatenate([p.positions for p in inst.primitives])
-        node_rows = np.concatenate([np.arange(s.start, s.stop) for s in rows.values()])
+        mesh = data['meshes'][mesh_index]
+        if static:
+            # Layout rows only cover triangles. A wholly static node keeps
+            # its points and lines too, in their original primitive order.
+            all_static = len(static) == len(rows)
+            detached = mesh['primitives'] if all_static else [mesh['primitives'][i] for i in sorted(static)]
+            for prim in detached:
+                attrs = prim['attributes']
+                for key in [k for k in attrs if k.startswith(('JOINTS_', 'WEIGHTS_'))]:
+                    del attrs[key]
+            if all_static and inst.skin is None:
+                continue
+            # A glTF skin applies to a node, so move static primitives onto
+            # their own node. Keep the original transform and material data.
+            extra = {'name': inst.name + '_static', 'mesh': mesh_index}
+            if not all_static:
+                extra['mesh'] = len(data['meshes'])
+                data['meshes'].append(dict(mesh, primitives=detached))
+            if inst.skin is None:
+                node.setdefault('children', []).append(len(nodes))
+            else:
+                scene_nodes.append(len(nodes))
+                if shift is not None:
+                    _translate_node(extra, shift)
+            nodes.append(extra)
+            if all_static:
+                node.pop('skin', None)
+                node.pop('mesh')
+                continue
+        node['skin'] = skin_for(inst.world)
+        rigged = np.concatenate([p.positions for p in inst.primitives if p.index not in static])
+        node_rows = np.concatenate([np.arange(s.start, s.stop) for i, s in rows.items() if i not in static])
         tree = None
 
-        for index, prim in enumerate(data['meshes'][mesh_index]['primitives']):
+        for index, prim in enumerate(mesh['primitives']):
+            if index in static:
+                continue
             attrs = prim['attributes']
             if index in rows:
                 take = rows[index]
@@ -474,6 +538,8 @@ def _apply_rig(scene, document, rig: SkinnedRig, auto_ground: bool = False) -> b
                 attrs[f'WEIGHTS_{s}'] = writer.accessor(
                     weights[:, cols].astype(weights.dtype.newbyteorder('<')), 'VEC4', weight_component,
                     normalized=rig.normalized_weights, target=ARRAY_BUFFER)
+        if static:
+            mesh['primitives'] = [p for i, p in enumerate(mesh['primitives']) if i not in static]
 
     # Skins the input had are unreferenced now that its mesh nodes point at
     # ours: glTF readers warn about (and some reject) unused skins.

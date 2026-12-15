@@ -5,7 +5,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
-from ..skeleton.geometry import norm
+from ..skeleton.geometry import norm, unit
 
 
 @dataclass
@@ -15,6 +15,28 @@ class Mesh:
     area: np.ndarray
     original_to_node: np.ndarray
     node_to_original: np.ndarray
+
+
+class Components:
+    """Classify the welded islands once for heat recovery and transfer."""
+
+    def __init__(self, mesh, graph):
+        count, self.labels = connected_components(graph, directed=False)
+        self.parts = self.labels[mesh.faces[:, 0]]
+        self.size = np.bincount(self.labels, minlength=count)
+        self.area = np.bincount(self.parts, weights=mesh.area, minlength=count)
+        faces = np.bincount(self.parts, minlength=count)
+        # A closed triangulated shell has at least 2V - 4 faces.
+        self.sheets = (self.size <= 48) & (faces > 0) & (faces < 2 * self.size - 4)
+        self.sheets[self.area.argmax()] = False
+        self.cards = self.sheets & (self.area < .03 * self.area.max())
+        minimum = .05 * self.area.sum()
+        if self.area[self.cards].sum() < minimum:
+            self.cards[:] = False
+        if self.area[self.sheets].sum() < minimum:
+            self.sheets[:] = False
+        self.independent = np.zeros(count, bool)
+        self.attachment = np.zeros(len(self.labels), bool)
 
 
 def _seams(vertices, faces, normals, ends):
@@ -85,3 +107,39 @@ def adjacency(mesh, check):
     edges = csr_matrix((values.ravel(), (faces.ravel(), faces[:, [1, 2, 0]].ravel())),
                        shape=(n, n))
     return edges + edges.T
+
+
+def couple_walls(mesh, graph, labels, surface, check):
+    """Add local diffusion edges through a thin wall, never across parts."""
+    points = mesh.vertices
+    normals = np.zeros_like(points)
+    for start in range(0, len(mesh.faces), 65536):
+        check()
+        faces = mesh.faces[start:start + 65536]
+        a, b, c = points[faces].transpose(1, 0, 2)
+        area_normal = np.cross(b - a, c - a)
+        for corner in range(3):
+            np.add.at(normals, faces[:, corner], area_normal)
+
+    # An inward ray crosses the material, whereas an outward ray could
+    # bridge the air gap between touching limbs. Retain the original BVH
+    # face indices even when build_mesh discarded degenerate faces.
+    eps = surface.scale * 1e-5
+    target = np.full(len(points), -1, np.int32)
+    for start in range(0, len(points), 32768):
+        check()
+        block = slice(start, start + 32768)
+        direction = -unit(normals[block])
+        dist, facing, hit = surface.cast_faces(points[block] + eps * direction, direction)
+        rows = np.flatnonzero((hit >= 0) & surface.wall_hits(dist, facing))
+        source = start + rows
+        tri = mesh.original_to_node[surface.faces[hit[rows]]]
+        gap = norm(points[tri] - points[source, None])
+        nearest = tri[np.arange(len(rows)), gap.argmin(1)]
+        local = ((labels[source] == labels[nearest]) & (source != nearest)
+                 & (gap.min(1) < 2 * surface.wall_limit))
+        target[source[local]] = nearest[local]
+
+    rows = np.flatnonzero(target >= 0)
+    links = csr_matrix((np.ones(len(rows), np.float32), (rows, target[rows])), shape=graph.shape)
+    return graph + links + links.T

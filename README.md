@@ -327,6 +327,7 @@ adds the following:
 - **Skins:** each inverse bind matrix includes the mesh node's placement, so vertex data is left as stored. glTF ignores a skinned mesh node's own transform. Skins of the input that no node refers to any more are dropped.
 - **`JOINTS_0`/`WEIGHTS_0`:** added to every primitive of the rigged meshes, replacing existing joint/weight attributes (including additional influence sets). Points and lines take the influences of their nearest rigged vertex.
 - **Mesh copies:** a mesh used by several nodes gets one copy per extra node, sharing its geometry, so each use can have its own weights.
+- **Static props** are excluded from skeleton inference and skinning. When they share a node with a rigged mesh, the exporter moves them to a separate unskinned node.
 
 The Python API `apply_rig` defaults to `auto_ground=False`; the Python CLI
 client passes `auto_ground=True` unless `--no-auto-ground` is set. The three.js
@@ -478,6 +479,11 @@ chunk and a BIN chunk.
   - The byte ranges of the two arrays, and `bin.compression`, which is `zlib` (RFC 1950, which browsers call `"deflate"` in `DecompressionStream`).
   - `layout`.
 - **BIN chunk:** two row-major `(vertex_count, 4)` arrays: `joint_indices` (`uint8`, or `uint16` above 256 joints) and `joint_weights` (normalized `uint16`, each row summing to 65535).
+
+The optional header field `static_ranges` lists pairs `[first_row, count]` in layout order.
+Each range covers one complete primitive. Its normalized rows are placeholders for
+older clients, which will attach the part to the root. The Python and three.js
+decoders clear these rows and keep the primitive outside the skin.
 
 Rows follow `layout`, which spells out the vertex order:
 - The default scene's mesh nodes, depth-first.

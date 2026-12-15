@@ -5,7 +5,8 @@ from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import splu
 
 from ..glb_io import SparseSkin
-from .mesh import adjacency
+from .binding import recover_sources
+from .mesh import Components, adjacency, couple_walls
 
 
 # Estimate two factors with fill-in, indices and work space. This controls
@@ -100,9 +101,15 @@ def _solve(points, graph, heat, owners, rows, skin, budget, check):
     return True
 
 
-def diffuse(mesh, owners, heat, check):
+def diffuse(mesh, owners, heat, check, surface=None, parents=None, distance=None):
     graph = adjacency(mesh, check)
-    count, labels = connected_components(graph, directed=False)
+    components = Components(mesh, graph)
+    labels = components.labels
+    count = len(components.size)
+    if surface is not None and surface.thin_shell:
+        graph = couple_walls(mesh, graph, labels, surface, check)
+    elif parents is not None:
+        recover_sources(mesh, components, owners, heat, distance, parents, surface.scale)
     n = len(labels)
     skin = SparseSkin(np.zeros((n, 4), np.int32), np.zeros((n, 4), np.float32))
     active = heat > 0
@@ -118,7 +125,7 @@ def diffuse(mesh, owners, heat, check):
     skin.weights[rigid, 0] = 1
     mixed = np.flatnonzero((lower < upper)[labels])
     if not len(mixed):
-        return skin, labels, 0, 0
+        return skin, components, 0, 0
     budget = max(1, _FACTOR_BYTES // _BYTES_PER_ENTRY)
     order = mixed[np.argsort(labels[mixed], kind="stable")]
     boundaries = np.flatnonzero(np.r_[True, np.diff(labels[order]) != 0, True])
@@ -137,4 +144,4 @@ def diffuse(mesh, owners, heat, check):
                       rows, skin, budget, check):
             failed += 1
         start = end
-    return skin, labels, proxies, failed
+    return skin, components, proxies, failed

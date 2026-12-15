@@ -73,6 +73,9 @@ class Surface:
         self.center = (vertices.min(0) + vertices.max(0)) / 2
         self.axis = None
         self.volume_confidence = 0.
+        self.wall_limit = .005 * self.scale
+        self.thin_shell = False
+        self.faces = faces
         self.scene = None
         sample = _sample(vertices, faces)
         if sample is None:
@@ -89,6 +92,11 @@ class Surface:
         eps = self.scale * 1e-5
         dist, facing = self.cast(self.points - eps * normals, -normals)
         exterior, _ = self.cast(self.points + eps * normals, normals)
+        # Estimate typical wall thickness by area. Allow thicker folds on
+        # a shell, but never bridge a gap over one percent of the extent.
+        # A few thin details alone cannot pass the coverage test.
+        self.wall_limit = float(np.clip(2 * np.median(dist), self.wall_limit, .01 * self.scale))
+        self.thin_shell = self.wall_hits(dist, facing).mean() > .8
         reliable = ((dist > self.scale * .006) & (dist < self.scale)
                     & (facing > .25) & (exterior > dist))
         self.volume_confidence = float(reliable.mean())
@@ -102,12 +110,19 @@ class Surface:
         self._find_symmetry(extent, normals)
         self._inside = {}
 
+    def wall_hits(self, distance, facing):
+        return (distance < self.wall_limit) & (facing > .8)
+
     def cast(self, points, directions):
+        distance, facing, _ = self.cast_faces(points, directions)
+        return distance, facing
+
+    def cast_faces(self, points, directions):
         hits = self.scene.run(np.ascontiguousarray(points, np.float32),
                               np.ascontiguousarray(directions, np.float32), output=1)
         hits["Ng"][hits["primID"] < 0] = 0
         facing = (unit(hits["Ng"]) * directions).sum(axis=1)
-        return hits["tfar"], facing
+        return hits["tfar"], facing, hits["primID"]
 
     def _find_symmetry(self, extent, normals):
         # Check the reflected surface itself, before looking at any bones.

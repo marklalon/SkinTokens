@@ -124,13 +124,14 @@ def prepare_inputs(source, params: GenParams, request_id: str,
     a single model batch holding the configured number of point clouds, cloud
     ``i`` sampled under ``derive_seed(params.seed, i)``.
 
-    Returns ``(InferInput, (scene, normalized mesh))``: the parsed scene stays with the CPU side,
+    Returns ``(InferInput, (scene, normalized mesh, body, static mask))`` on the CPU side,
     so export need not parse the file again.
     """
     from src.data.seeding import sample_point_clouds, seeded_rng
     from src.rig_package.glb_io import InputLimits
     from src.rig_package.info.asset import Asset
     from src.rig_package.parser.glb import GlbParser
+    from .geometry import character_scene
 
     cancellation.raise_if_cancelled()
     if progress_callback:
@@ -138,10 +139,11 @@ def prepare_inputs(source, params: GenParams, request_id: str,
 
     transform = state.transform
     scene = _load_input(source, InputLimits.from_env())
+    body, static = character_scene(scene, cancellation.raise_if_cancelled)
     # The model only sees normals at its sampled points (the export copies
     # the file's own). When the transform moves the vertices, normals are
     # not loaded and the sampler computes them at its points only.
-    asset = GlbParser.asset_from_scene(scene, include_normals=not transform.rebuilds_normals)
+    asset = GlbParser.asset_from_scene(body, include_normals=not transform.rebuilds_normals)
     # The class the model is conditioned on (the dataset key the dataloader
     # path used to derive it from).
     asset.cls = "articulation"
@@ -160,7 +162,7 @@ def prepare_inputs(source, params: GenParams, request_id: str,
                            cls=asset.cls, path=asset.path)
     infer_input = InferInput(vertices=vertices.numpy(), normals=normals.numpy(),
                              cls=asset.cls)
-    return infer_input, (scene, mesh)
+    return infer_input, (scene, mesh, body, static)
 
 
 def finish_skin(asset, request_id: str, sample_idx: int, device: Optional[str] = None):
@@ -220,7 +222,7 @@ def _report_sample_progress(progress_callback, sample_count: int, sample_idx: in
 def export_samples(preds: list, params: GenParams, request_id: str,
                    cancellation: Cancellation, progress_callback,
                    tmp_output_dir: Optional[Path] = None, scene=None,
-                   source=None) -> list[bytes]:
+                   source=None, body=None, static=None) -> list[bytes]:
     """Stage 3 (CPU): export each predicted asset in the ``params.output``
     format, a rig payload or a GLB (sample ``i`` under
     ``derive_seed(params.seed, i)``: the rig transfer subsamples points).
@@ -245,6 +247,8 @@ def export_samples(preds: list, params: GenParams, request_id: str,
     outputs: list[bytes] = []
     if scene is None and preds:
         scene = _load_input(source or preds[0].asset.path, InputLimits.from_env())
+    if body is None:
+        body = scene
 
     for sample_idx, pred in enumerate(preds):
         cancellation.raise_if_cancelled()
@@ -255,7 +259,7 @@ def export_samples(preds: list, params: GenParams, request_id: str,
         assert asset is not None
         if params.skeleton_only:
             with seeded_rng(derive_seed(params.seed, candidate_index)):
-                outputs.append(skeleton_json(asset, scene))
+                outputs.append(skeleton_json(asset, body))
             _report_sample_progress(progress_callback, sample_count, sample_idx, "exported")
             continue
         skin = getattr(pred, "skin", None)
@@ -265,12 +269,15 @@ def export_samples(preds: list, params: GenParams, request_id: str,
         with seeded_rng(derive_seed(params.seed, candidate_index)):
             rig = transfer_rig(
                 source_asset=asset,
-                scene=scene,
+                scene=body,
                 skin=skin,
                 group_per_vertex=GROUP_PER_VERTEX,
                 # Shift the whole scene so its bottom sits at Z=0.
                 auto_ground=True,
             )
+        if static is not None:
+            from .geometry import restore_static
+            rig = restore_static(rig, scene, static)
         if params.output == "rig":
             outputs.append(encode_rig_payload(scene, rig))
         else:
@@ -364,23 +371,25 @@ def run_job(params: dict, payload: Any, cancellation: Cancellation, progress=Non
     if stage == "export":
         context, preds_data = payload
         del payload
-        scene, mesh = unpack(context)
+        scene, mesh, body, static = unpack(context)
         cancellation.raise_if_cancelled()
         reporter.report(85, "scoring skeletons")
         for prediction, surface in _predictions(unpack(preds_data), mesh, cancellation, request_id):
             try:
+                if static is not None:
+                    prediction.quality["static_vertices"] = int(static.sum())
                 if not gen.skeleton_only:
                     import numpy as np
                     from src.rig_package import skinning
 
                     reporter.report(85, "computing skin weights")
-                    ends = np.cumsum([part.vertex_count for part in scene.instances])
+                    ends = np.cumsum([part.vertex_count for part in body.instances])
                     prediction.skin, stats = skinning.bind(
                         prediction.asset, surface, ends, cancellation.raise_if_cancelled)
                     skinning.quality.attach(prediction.quality, stats)
                     logger.info("[%s] candidate=%d skin=%s", request_id, prediction.index, stats)
                 output, = STAGES["export"]([prediction], gen, request_id, cancellation,
-                                           reporter.report, scene=scene)
+                                           reporter.report, scene=scene, body=body, static=static)
             except GenerationError as exc:
                 logger.warning("[%s] candidate=%d export failed: %s",
                                request_id, prediction.index, exc)

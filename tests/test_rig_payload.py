@@ -149,6 +149,45 @@ def test_payload_for_another_input_is_refused(tmp_path):
         build_glb(str(other), payload)
 
 
+def test_static_range_applies_to_one_mesh_use_only(tmp_path):
+    from src.rig_package.glb_io import apply_rig
+
+    path = _instances(tmp_path / "input.glb")
+    scene = load_scene(path)
+    asset, skin = _predicted(path, 3, False)
+    rig = transfer_rig(asset, scene, skin=skin)
+    rig.weights[3:7] = 0
+    rig.ids[3:7] = 0
+    payload = encode_rig_payload(scene, rig)
+    assert _split(payload)[0]["static_ranges"] == [[3, 4]]
+    np.testing.assert_array_equal(decode_rig_payload(payload).rig.weights, rig.weights)
+    out = load_scene(apply_rig(scene, payload))
+    assert [i.vertex_count for i in out.instances] == [3, 4, 7]
+    assert [i.skin is None for i in out.instances] == [False, True, False]
+    np.testing.assert_allclose(out.instances[1].primitives[0].positions,
+                               scene.instances[0].primitives[1].positions)
+
+
+@pytest.mark.parametrize("mode", [0, 3])  # points and line strip
+def test_static_skinned_node_keeps_non_triangle_primitives(tmp_path, mode):
+    from src.rig_package.glb_io import apply_rig
+
+    path = _instances(tmp_path / "input.glb")
+    scene = load_scene(path)
+    scene.document.data["meshes"][0]["primitives"][1]["mode"] = mode
+    asset, skin = _predicted(path, 3, False)
+    rig = transfer_rig(asset, scene, skin=skin)
+    skinned = load_scene(apply_rig(scene, encode_rig_payload(scene, rig)))
+    rig.weights[:7] = 0
+    rig.ids[:7] = 0
+    out = load_scene(apply_rig(skinned, encode_rig_payload(skinned, rig)))
+    fixed, = [inst for inst in out.instances if inst.skin is None]
+    primitives = out.document.data["meshes"][fixed.mesh]["primitives"]
+    assert [p.get("mode", 4) for p in primitives] == [4, mode, 4]
+    for prim in primitives:
+        assert not any(k.startswith(("JOINTS_", "WEIGHTS_")) for k in prim["attributes"])
+
+
 def _split(payload):
     json_len = struct.unpack_from("<I", payload, 12)[0]
     header = json.loads(payload[20:20 + json_len])
@@ -188,6 +227,7 @@ def _bomb(header):
     (lambda p: _tampered(p, _bomb), "zlib"),
     (lambda p: _tampered(p, lambda h: h["joint_weights"].__setitem__("normalized", False)), "normalized"),
     (lambda p: _tampered(p, lambda h: h.__setitem__("ground_offset", [0, 1])), "3-vectors"),
+    (lambda p: _tampered(p, lambda h: h.__setitem__("static_ranges", [[1, 3]])), "static_ranges"),
 ])
 def test_malformed_payloads_are_value_errors(tmp_path, mutate, match):
     _, payload = _payload(tmp_path)

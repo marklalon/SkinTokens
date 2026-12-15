@@ -166,7 +166,7 @@ def test_reliable_sections_guide_bounded_centering_and_extension(trunk):
 
 def test_same_batch_fallback_and_error_isolation(monkeypatch, trunk):
     rows = [candidate(i, [[-.9, 0, 0], [.9, 0, 0]], [-1, 0]) for i in (3, 1)]
-    payload = pack((None, trunk)), pack(rows)
+    payload = pack((None, trunk, None, None)), pack(rows)
     params = dict(stage="export", seed=42, skeleton_only=True)
     seen = []
 
