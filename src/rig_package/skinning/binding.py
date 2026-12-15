@@ -4,6 +4,7 @@ from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
 
 from ..skin_interp import select_top_k
+from ..skeleton.completion import panel_branches, wing_groups
 from ..skeleton.geometry import nearest_bones, norm, unit
 
 
@@ -254,13 +255,74 @@ def _heat(mesh, distance, scale):
     return np.minimum(50., 4 * mass / (distance**2 + (scale * 1e-5)**2))
 
 
-def sources(asset, mesh, surface, check):
+def _segments(joints, parents, scale):
     """A segment rotates with its parent. Give leaves a short outward segment."""
-    joints, parents = asset.joints.astype(float), asset.parents
     leaves = np.flatnonzero(np.bincount(parents[1:], minlength=len(joints)) == 0)
     delta = joints[leaves] - joints[parents[leaves]]
-    tips = joints[leaves] + unit(delta) * np.minimum(norm(delta) * .35, .04 * surface.scale)[:, None]
-    heads, links = np.vstack((joints, tips)), np.r_[parents, leaves]
+    tips = joints[leaves] + unit(delta) * np.minimum(norm(delta) * .35, .04 * scale)[:, None]
+    return np.vstack((joints, tips)), np.r_[parents, leaves]
+
+
+def panel_sources(asset, mesh, surface, owners, distance, heat, reach, check):
+    """Seed each disconnected membrane from its own branch on both layers."""
+    branches = panel_branches(asset, surface)
+    if not branches:
+        return []
+    labels = surface.appendages.vertex_panel[mesh.node_to_original]
+    panels = []
+    for k, ids in branches.items():
+        check()
+        rows = np.flatnonzero(labels == k)
+        if surface.fluttering:
+            # An explicit rigid attachment needs no line-of-sight test.
+            ids = ids[:1]
+            owners[rows] = ids[0]
+            distance[rows] = 0
+            reach[ids[0]] = norm(mesh.vertices[rows] - asset.joints[ids[0]]).max()
+        else:
+            # Local parent indices, with the incoming torso edge excluded.
+            links = np.searchsorted(ids, asset.parents[ids])
+            links[0] = -1
+            heads, links = _segments(asset.joints[ids].astype(float), links, surface.scale)
+            distance[rows], ends = nearest_bones(mesh.vertices[rows], heads, links, check)
+            owners[rows] = ids[links[ends]]
+        panels.append((rows, ids))
+    # The second surface of a double-sided panel can occlude the entire
+    # first surface. A measured panel already establishes their attachment.
+    local = _heat(mesh, distance, surface.scale)
+    for rows, _ in panels:
+        heat[rows] = local[rows]
+    return panels
+
+
+def isolate_wings(skin, panels, owners, asset, surface):
+    """Enforce ownership after card transfer and any other cross-part blends."""
+    for rows, ids in panels:
+        if len(ids) == 1:
+            skin.ids[rows, 0] = ids[0]
+            skin.weights[rows] = (1, 0, 0, 0)
+            continue
+        weights = np.where(np.isin(skin.ids[rows], ids), skin.weights[rows], 0.)
+        total = weights.sum(1)
+        skin.weights[rows] = weights / np.maximum(total[:, None], 1e-8)
+        empty = rows[total < 1e-8]
+        skin.ids[empty, 0] = owners[empty]
+        skin.weights[empty] = (1, 0, 0, 0)
+    if surface.fluttering:
+        # A control can also pick up stray weights outside a traced panel,
+        # or belong to a decoded wing without any separate component.
+        remap = np.arange(asset.J, dtype=skin.ids.dtype)
+        for ids in wing_groups(asset, surface):
+            if len(ids) == 2 and not (asset.parents == ids[1]).any():
+                remap[ids[1]] = ids[0]
+        rows = np.flatnonzero((remap[skin.ids] != skin.ids).any(1))
+        if len(rows):
+            skin.ids[rows], skin.weights[rows] = _merge(remap[skin.ids[rows]], skin.weights[rows])
+
+
+def sources(asset, mesh, surface, check):
+    joints = asset.joints.astype(float)
+    heads, links = _segments(joints, asset.parents, surface.scale)
     points = mesh.vertices
     distance, ends = nearest_bones(points, heads, links, check)
     _fork_sources(heads, links, surface, points, distance, ends, check)

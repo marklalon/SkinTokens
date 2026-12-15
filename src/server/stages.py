@@ -92,7 +92,7 @@ class Prediction:
 def _predictions(candidates, mesh, cancellation, request_id, species=None):
     """Compare repaired candidates, retaining the same-batch export fallbacks."""
     from src.rig_package.skeleton.scoring import rank, score_appendages
-    from src.rig_package.skeleton.repair import repair
+    from src.rig_package.skeleton.repair import finish_wings, repair
 
     check = cancellation.raise_if_cancelled
     surface, ranked, excluded = rank(mesh, candidates, check, species=species)
@@ -106,9 +106,10 @@ def _predictions(candidates, mesh, cancellation, request_id, species=None):
                  [(r.index, r.score, r.parts) for r, _ in repaired], excluded)
     for result, repairs in repaired:
         check()
+        asset = finish_wings(result.asset, surface, repairs)
         quality = result.quality(repairs)
         logger.info("[%s] candidate=%d quality=%s", request_id, result.index, quality)
-        yield Prediction(result.asset, index=result.index, quality=quality), surface
+        yield Prediction(asset, index=result.index, quality=quality), surface
 
 
 def select_candidate(candidates: list[Candidate], mesh, *, species=None) -> Prediction:

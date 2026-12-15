@@ -110,8 +110,8 @@ The upstream [Hugging Face Space](https://huggingface.co/spaces/VAST-AI/SkinToke
 > and ranks all valid candidates, computes bone heat weights for the selected
 > skeleton and checks deformation.
 > Use `--skeleton-only` to skip skinning and receive JSON. The offline
-> `demo.py` uses model-generated weights unless it rebuilds a leg or wing
-> hierarchy. In that case it recomputes weights with the server's CPU binder.
+> `demo.py` uses the server's CPU binder for repaired hierarchies, verified
+> independent wing panels and fluttering wings. Other rigs use model weights.
 
 When separate, paired mesh components provide reliable cross sections, the
 repair stage checks thin legs and independent wing panels individually.
@@ -121,12 +121,19 @@ missing branches from a supported wing fork. The repair log identifies
 these edits as `complete_legs`, `complete_panels` and `mirror_fan`. Fused wings
 with no predicted fork on either side still depend on the model.
 
+Each verified independent wing panel takes weights only from its own
+branch. The assignment includes both layers of a double-sided membrane and
+all UV seam copies. Forewings and hindwings can rotate independently.
+
 Pass `--species "Winged, Fluttering"` to either Python CLI or send
 `"species": "Winged,Fluttering"` in the WebSocket header for the MotionBackend
 fluttering layout. Each recognized wing has at most a root and one terminal
-child. Independent panels get separate roots. The same limit applies to
-decoded wings without panel guides (`limit_fluttering`). Other species and
-requests without species retain the general branching rules.
+child (`limit_fluttering`). Ranking uses the full wing span. After ranking,
+`place_wing_helpers` places an unskinned control 40% of the way from the root
+to the measured tip. Each matched panel is rigidly bound to its own root.
+For wings without a panel guide, the control length is estimated from surface
+samples along the decoded wing direction. Other species and requests without
+species retain the general branching rules and within-panel blending.
 
 ```sh
 python serve.py

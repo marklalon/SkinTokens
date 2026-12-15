@@ -6,6 +6,13 @@ from scipy.spatial.distance import cdist
 from .geometry import distinct_tips, nearest_bones, norm
 
 
+HELPER_FRACTION = .4
+
+
+def _controls(paths):
+    return paths[:, 0] + HELPER_FRACTION * (paths[:, -1] - paths[:, 0])
+
+
 def _replace(asset, remove, coords, parents, label):
     """Replace whole terminal branches. Parent indices refer to the old tree
     followed by the new joints, in topological order.
@@ -99,11 +106,20 @@ def _complete(asset, surface, paths, wing):
     distances = cdist(j, guides.reshape(-1, 3)).reshape(asset.J, len(paths), -1).min(2) / scale
     distance = distances.min(1)
     owner = distances.argmin(1)
+    if capped:
+        # A previously exported helper lies on the chord, which can be
+        # closer to another panel's curved centerline.
+        controls = cdist(j, _controls(guides)) / scale
+        helper = controls.min(1) < .015
+        owner[helper] = controls[helper].argmin(1)
+        distance[helper] = controls[helper].min(1)
     if wing:
         panels = surface.points[surface.appendages.panel_probes]
         tree = cKDTree(panels)
         eligible &= tree.query(guides)[0].max(axis=1) <= .04 * scale
         supported = tree.query(j)[0] < .035 * scale
+        if capped:
+            supported |= helper
         distal = lateral > .09
         near = supported & (distance < np.where(distal, .16, .06)) & (lateral > .009)
     else:
@@ -148,7 +164,7 @@ def _complete(asset, surface, paths, wing):
             chain = j[ids].astype(float)
             tips_fit = norm(chain[-1] - guides[k, -1]) <= tolerance
             if capped:
-                if len(ids) == 2 and tips_fit and norm(chain[0] - roots[k]) <= tolerance:
+                if len(ids) == 2 and (tips_fit or helper[ids[-1]]) and norm(chain[0] - roots[k]) <= tolerance:
                     eligible[k] = False
                     continue
             elif tips_fit and distances[ids, k].max() <= 2 * tolerance / scale:
@@ -198,18 +214,18 @@ def limit_fluttering(asset, surface):
     works for fused membranes and meshes without paired leg components.
     """
     features = surface.appendages
-    j = (asset.joints - surface.center) / surface.scale
-    center = j[0, 0] if abs(j[0, 0]) < .03 else 0.
     if features.panels:
-        center = (np.mean([p[0, 0] for p in features.panels]) - surface.center[0]) / surface.scale
         # A malformed decode can attach floating tips to an antenna even
         # after all real membranes are covered. Remove only unsupported
         # terminal subtrees, before tracing a wing back towards the body.
-        tips = np.stack(features.panels)[:, -1]
+        paths = np.stack(features.panels)
         leaf = np.bincount(asset.parents[1:], minlength=asset.J) == 0
-        if cdist(tips, asset.joints[leaf]).min(1).max() <= .02 * surface.scale:
+        controls = cdist(_controls(paths), asset.joints)
+        gaps = np.minimum(cdist(paths[:, -1], asset.joints[leaf]), controls[:, leaf])
+        if gaps.min(1).max() <= .02 * surface.scale:
             far = cKDTree(surface.points).query(asset.joints)[0] > .045 * surface.scale
-            drop = far & (abs(j[:, 0] - center) > .09)
+            lateral = abs(asset.joints[:, 0] - paths[:, 0, 0].mean()) / surface.scale
+            drop = far & (lateral > .09) & (controls.min(0) > .015 * surface.scale)
             if drop.any():
                 # Area probes may miss a thin antenna or leg altogether.
                 drop[drop] &= cKDTree(asset.vertices).query(asset.joints[drop])[0] > .045 * surface.scale
@@ -219,10 +235,33 @@ def limit_fluttering(asset, surface):
                     drop[asset.parents[i]] = False
             if drop.any():
                 asset.delete_joints(np.flatnonzero(drop).tolist())
-                j = j[~drop]
+    remove = np.zeros(asset.J, bool)
+    for ids in wing_groups(asset, surface):
+        if len(ids) > 2:
+            root = ids[0]
+            tip = ids[norm(asset.joints[ids] - asset.joints[root]).argmax()]
+            remove[ids] = True
+            remove[[root, tip]] = False
+    if remove.any():
+        asset.delete_joints(np.flatnonzero(remove).tolist())
+
+
+def wing_groups(asset, surface):
+    """Use the same branch boundaries for depth, helper placement and skin."""
+    features = surface.appendages
+    j = (asset.joints - surface.center) / surface.scale
+    center = j[0, 0] if abs(j[0, 0]) < .03 else 0.
+    if features.panels:
+        center = (np.mean([p[0, 0] for p in features.panels]) - surface.center[0]) / surface.scale
     lateral = abs(j[:, 0] - center)
     labels = [str(name).casefold() for name in asset.joint_names]
     named = np.array(["wing" in name and "swing" not in name for name in labels])
+    recognized = named.copy()
+    if surface.fluttering and features.panels:
+        # The short control of an unnamed hindwing may no longer pass
+        # the lateral reach test used for the full-length branch.
+        controls = _controls(np.stack(features.panels))
+        recognized |= cdist(asset.joints, controls).min(1) < .015 * surface.scale
     possible = lateral > .009
     if features.legs:
         top = max(path[0, 2] for path in features.legs)
@@ -231,23 +270,83 @@ def limit_fluttering(asset, surface):
                            for name in labels])
     possible |= named
     possible[0] = False
-    remove = np.zeros(asset.J, bool)
     for ids in _groups(asset.parents, possible):
-        if len(ids) <= 2:
+        if len(ids) < 2:
             continue
         root = ids[0]
         reach = lateral[ids].max()
-        if not named[ids].any():
+        if not recognized[ids].any():
             if reach < .125:
                 continue
             # Reject long vertical legs even on a welded insect.
             if np.ptp(j[ids, 2]) > 1.5 * reach and j[ids, 2].min() < j[root, 2] - reach:
                 continue
-        tip = ids[norm(j[ids] - j[root]).argmax()]
-        remove[ids] = True
-        remove[[root, tip]] = False
-    if remove.any():
-        asset.delete_joints(np.flatnonzero(remove).tolist())
+        yield ids
+
+
+def panel_branches(asset, surface):
+    """Match whole branches, never individual vertices near overlapping wings."""
+    if not surface.appendages.panels:
+        return {}
+    paths = np.stack(surface.appendages.panels)
+    targets = paths[:, -1]
+    degrees = np.bincount(asset.parents[1:], minlength=asset.J)
+    matches = {}
+    for ids in wing_groups(asset, surface):
+        ends = asset.joints[ids[degrees[ids] == 0]]
+        if not len(ends):
+            continue
+        distances = cdist(targets, ends)
+        if surface.fluttering:
+            distances = np.minimum(distances, cdist(_controls(paths), ends))
+        # A shared stump that reaches two different panels cannot drive
+        # either panel independently.
+        if len(np.unique(distances.argmin(0))) > 1:
+            continue
+        gap = norm(paths[:, 0] - asset.joints[ids[0]])
+        cost = np.maximum(gap, distances.min(1))
+        k = int(cost.argmin())
+        if cost[k] <= .025 * surface.scale and (k not in matches or cost[k] < matches[k][0]):
+            matches[k] = (cost[k], ids)
+    return {k: ids for k, (_, ids) in matches.items()}
+
+
+def place_wing_helpers(asset, surface):
+    """Shorten controls only after selection has compared full wing spans."""
+    if not surface.fluttering:
+        return False
+    changed = False
+    paths = {ids[0]: surface.appendages.panels[k] for k, ids in panel_branches(asset, surface).items()}
+    for ids in wing_groups(asset, surface):
+        if len(ids) != 2:
+            continue
+        root, tip = ids
+        if (asset.parents == tip).any():
+            continue
+        origin, end = asset.joints[ids]
+        delta = end - origin
+        length = norm(delta)
+        if length <= 1e-4 * surface.scale:
+            continue
+        if root in paths:
+            target = origin + HELPER_FRACTION * (paths[root][-1] - origin)
+            if norm(target - end) > 1e-6 * surface.scale:
+                asset.joints[tip] = target
+                changed = True
+            continue
+        # Without a traced panel, estimate reach along the decoded axis.
+        # This also avoids shortening an existing helper on repeated export.
+        axis = delta / length
+        points = surface.points - origin
+        along = points @ axis
+        close = norm(points - along[:, None] * axis) < .06 * surface.scale
+        reach = along[close].max(initial=0.)
+        if reach < .1 * surface.scale:
+            continue
+        if not .3 * reach <= length <= .5 * reach:
+            asset.joints[tip] = origin + HELPER_FRACTION * reach * axis
+            changed = True
+    return changed
 
 
 def _graft(asset, surface, target, coords, links, joints):

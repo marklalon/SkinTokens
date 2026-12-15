@@ -86,8 +86,9 @@ def _panel_paths(xyz, labels, indices, parts, areas, center, scale):
     """Separate broad wing panels, coalescing double-sided copies."""
     candidates = np.flatnonzero(areas > .035 * areas.sum())
     if not 4 <= len(candidates) <= 16:
-        return (), []
-    paths, ids = [], []
+        return (), None
+    paths = []
+    panel = np.full(len(areas), -1, np.int8)
     for i in candidates:
         points = xyz[labels == i]
         x = points[:, 0] - center[0]
@@ -98,11 +99,16 @@ def _panel_paths(xyz, labels, indices, parts, areas, center, scale):
         tip = points[radius > .97 * radius.max()].mean(0)
         path = _sections(xyz[indices[parts == i]], root, tip, wing=True)
         if path is None:
-            return (), []
-        ids.append(i)
-        if not any(np.linalg.norm(path - other, axis=1).max() < .01 * scale for other in paths):
+            return (), None
+        # Keep both sides of a membrane together, including every UV copy.
+        for k, other in enumerate(paths):
+            if np.linalg.norm(path - other, axis=1).max() < .01 * scale:
+                panel[i] = k
+                break
+        else:
+            panel[i] = len(paths)
             paths.append(path)
-    return (tuple(paths), ids) if _paired(paths, center, scale) else ((), [])
+    return (tuple(paths), panel) if _paired(paths, center, scale) else ((), None)
 
 
 @dataclass(frozen=True)
@@ -113,6 +119,7 @@ class Appendages:
     panels: tuple = ()
     leg_probes: np.ndarray | None = None
     panel_probes: np.ndarray | None = None
+    vertex_panel: np.ndarray | None = None
 
 
 def _thin_legs(vertices, faces, area, center, scale, wings, probe_ids):
@@ -156,11 +163,14 @@ def _thin_legs(vertices, faces, area, center, scale, wings, probe_ids):
         return Appendages(wings), None
     if len(paths) != len(tips) or not _paired(paths, center, scale):
         return Appendages(wings, tips), use[parts]
-    panels, ids = (), []
+    panels, panel = (), None
     if wings:
-        panels, ids = _panel_paths(xyz, labels, indices, parts, areas, center, scale)
+        panels, panel = _panel_paths(xyz, labels, indices, parts, areas, center, scale)
     owners = parts[probe_ids]
-    return Appendages(wings, tips, tuple(paths), panels, use[owners], np.isin(owners, ids)), use[parts]
+    vertex_panel = panel[labels[index.ravel()]] if panel is not None else None
+    panel_probes = panel[owners] >= 0 if panel is not None else None
+    return Appendages(wings, tips, tuple(paths), panels, use[owners],
+                      panel_probes, vertex_panel), use[parts]
 
 
 def detect(vertices, faces, probes, *, trace=False):

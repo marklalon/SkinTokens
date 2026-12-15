@@ -3,7 +3,8 @@ import numpy as np
 
 from src.errors import GenerationError
 from . import quality
-from .binding import limit_wall_spill, prune, share_overlapping_tips, sources, transfer
+from .binding import (isolate_wings, limit_wall_spill, panel_sources, prune,
+                      share_overlapping_tips, sources, transfer)
 from .diffusion import diffuse
 from .mesh import build_mesh
 
@@ -14,6 +15,7 @@ def bind(asset, surface, ends, check):
     if not len(mesh.faces):
         raise GenerationError("no non-degenerate triangles for skinning")
     owners, distance, heat, reach = sources(asset, mesh, surface, check)
+    panels = panel_sources(asset, mesh, surface, owners, distance, heat, reach, check)
     check()
     skin, components, proxies, failed = diffuse(mesh, owners, heat, check, surface, asset.parents, distance)
     check()
@@ -24,6 +26,7 @@ def bind(asset, surface, ends, check):
         skin.weights[empty] = (1, 0, 0, 0)
     share_overlapping_tips(skin, mesh.vertices, asset.joints, asset.parents, check)
     limit_wall_spill(skin, mesh.vertices, asset.joints, asset.parents, surface, check)
+    isolate_wings(skin, panels, owners, asset, surface)
     order = np.argsort(-skin.weights, axis=1, kind="stable")
     skin.ids = np.take_along_axis(skin.ids, order, axis=1)
     skin.weights = np.take_along_axis(skin.weights, order, axis=1)

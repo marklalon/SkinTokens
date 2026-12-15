@@ -5,6 +5,7 @@ import trimesh
 
 from src.data.sampler import SamplerMix
 from src.data.seeding import sample_point_clouds, seeded_rng, derive_seed
+from src.rig_package import skinning
 from src.rig_package.appendages import sampling_regions
 from src.rig_package.info.asset import Asset
 from src.rig_package.skeleton import validate
@@ -198,7 +199,9 @@ def test_fluttering_panels_have_one_root_and_one_leaf_each():
         for root, tip in np.reshape(wings, (4, 2)):
             assert rig.parents[root] < 4 and rig.parents[tip] == root
             assert (rig.parents == root).sum() == 1 and not (rig.parents == tip).any()
-            assert abs(rig.joints[tip, 0]) > .8
+            span = 1 - abs(rig.joints[root, 0])
+            assert .3 < np.linalg.norm(rig.joints[tip] - rig.joints[root]) / span < .5
+        assert "incomplete_wing_coverage" not in result.quality["warnings"]
         assert complete_prediction(rig, Surface(mesh, species=species))[1] == []
 
 
@@ -212,9 +215,41 @@ def test_fluttering_limits_decoded_fans_even_without_panel_guides():
     surface, (old,), _ = rank(asset, [row], lambda: None, species="Winged,Fluttering")
     assert not surface.appendages.panels
     rig, edits = complete_prediction(old.asset, surface)
-    assert edits == ["limit_fluttering"]
+    assert edits == ["limit_fluttering", "place_wing_helpers"]
     assert rig.parents.tolist() == [-1, 0, 1, 0, 3, 0, 5, 6]
-    np.testing.assert_array_equal(rig.joints, row.joints[[0, 1, 4, 6, 8, 9, 10, 11]])
+    np.testing.assert_array_equal(rig.joints[[0, 1, 3, 5, 6, 7]], row.joints[[0, 1, 6, 9, 10, 11]])
+    np.testing.assert_allclose(rig.joints[[2, 4], 0], [.484, -.484], atol=.005)
+    assert complete_prediction(rig, surface)[1] == []
+    skin, _ = skinning.bind(rig, surface, None, lambda: None)
+    assert not np.isin(skin.ids[skin.weights > 0], [2, 4]).any()
+
+
+def test_fore_and_hind_wings_use_disjoint_weights_across_layers_and_seams():
+    mesh = insect()
+    for species in ("Winged, Fluttering", None):
+        surface = Surface(mesh, species=species)
+        rig = select_candidate([crossed()], mesh, species=species).asset
+        # The panel assignment also works before the joints have semantic names.
+        rig.joint_names = [f"unknown_{i}" for i in range(rig.J)]
+        skin, _ = skinning.bind(rig, surface, None, lambda: None)
+        used = set()
+        for side in (-1, 1):
+            for front in (-1, 1):
+                x, y, z = mesh.vertices.T
+                rows = (x * side > .055) & (y * front > 0) & (z > .02) & (z < .04)
+                assert z[rows].min() < .031 and z[rows].max() > .033
+                active = set(skin.ids[rows][skin.weights[rows] > 0])
+                assert active and used.isdisjoint(active)
+                used.update(active)
+                for i in active:
+                    assert rig.joints[i, 0] * side > 0 and rig.joints[i, 1] * front > 0
+                if species:
+                    root, = active
+                    tip, = np.flatnonzero(rig.parents == root)
+                    assert tip not in skin.ids[skin.weights > 0]
+                    assert (skin.weights[rows, 0] == 1).all()
+                else:
+                    assert len(active) > 1
 
 
 def test_fluttering_prunes_floating_tips_before_tracing_an_antenna():

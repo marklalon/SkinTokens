@@ -6,7 +6,7 @@ import numpy as np
 from scipy.spatial.distance import cdist
 
 from src.errors import GenerationError
-from .completion import complete_legs, complete_panels, limit_fluttering, mirror_fan
+from .completion import complete_legs, complete_panels, limit_fluttering, mirror_fan, place_wing_helpers
 from .geometry import norm, unit
 from .scoring import evaluate, finalize
 
@@ -282,6 +282,16 @@ def repair(surface, current, ranked, check, *, completion_only=False):
     return current, applied
 
 
+def finish_wings(asset, surface, edits):
+    """Keep the full-length candidate intact for scoring and peer comparisons."""
+    if surface.fluttering:
+        proposal = replace(asset, matrix_local=asset.matrix_local.copy())
+        if place_wing_helpers(proposal, surface):
+            edits.append("place_wing_helpers")
+            return proposal
+    return asset
+
+
 def complete_prediction(asset, surface):
     """Offline single-sample path. Discard stale weights only on a real edit."""
     if not any(_completions(surface)):
@@ -289,4 +299,5 @@ def complete_prediction(asset, surface):
     bare = replace(asset, skin=None, sampled_vertex_groups=None)
     current = evaluate(surface, 0, bare)
     result, edits = repair(surface, current, [], lambda: None, completion_only=True)
-    return (result.asset if edits else asset), edits
+    finished = finish_wings(result.asset, surface, edits)
+    return (finished if edits else asset), edits

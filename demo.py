@@ -312,8 +312,9 @@ def run_rig(
                     out_path.write_bytes(skeleton_json(asset, load_scene(asset.path), auto_ground))
                 else:
                     skin = None
-                    if additions:
-                        # The original model weights refer to the old hierarchy.
+                    if additions or surface.appendages.panels or surface.fluttering:
+                        # Rebind changed hierarchies and enforce independent
+                        # panel weights even when the decoder got the bones right.
                         from src.rig_package.skinning import bind
                         skin, _ = bind(asset, surface, None, lambda: None)
                     transfer_rigging(
