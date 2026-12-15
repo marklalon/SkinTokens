@@ -105,12 +105,11 @@ The upstream [Hugging Face Space](https://huggingface.co/spaces/VAST-AI/SkinToke
 
 ### WebSocket Server and Python Client
 
-> **Stage 2 of the [inference refactor](docs/inference-refactor.md)** supports
-> skeleton JSON only. Use `--skeleton-only`. The server scores candidates against
-> the mesh and keeps local repairs that improve the result. Rig and GLB requests are
-> rejected before upload until procedural skinning is available. The rig
-> protocol below remains documented for existing deployments. Use `demo.py`
-> for offline model-generated skin weights.
+> **Stage 3 of the [inference refactor](docs/inference-refactor.md)** returns one
+> rig by default. The GPU generates skeleton candidates. A CPU worker scores
+> and repairs the winner, computes bone heat weights and checks deformation.
+> Use `--skeleton-only` to skip skinning and receive JSON. The offline
+> `demo.py` still supports model-generated skin weights.
 
 ```sh
 python serve.py
@@ -121,6 +120,7 @@ The server listens on port 8087 by default. `GET /health` reports readiness and 
 Health `status` is `"ok"` while requests can be admitted and `"busy"` when `admitted >= max_admitted` (both HTTP 200). It returns `"loading"` with HTTP 503 while the worker pools are unavailable. The separate `working` boolean indicates active generation work (`active_jobs > 0`), even when there is still queue capacity. In `pool` and `cpu_pool`, `working` is the number of workers running a job.
 
 ```sh
+python skintokens_client.py --server 127.0.0.1:8087 --input examples/giraffe.glb --output results/giraffe.glb
 python skintokens_client.py --server 127.0.0.1:8087 --input examples/giraffe.glb --skeleton-only --output results/giraffe.json
 ```
 
@@ -151,11 +151,13 @@ Pass `skeleton_only=True` to `model.predict_step(batch, make_asset=True, skeleto
 
 For WebSocket requests send `"skeleton_only": true` and omit `output`. The done message reports `"format": "skeleton"` and each sample in the binary frame is UTF-8 JSON.
 
-The optional `done.quality` object contains the final `score` (0–100), `confidence`
+The optional `done.quality` object contains the skeleton `score` (0–100), `confidence`
 (`high`, `medium`, or `low`), `warnings`, `repaired`, and a list of accepted
-`repairs`. The Python client prints a warning for low confidence and still saves
-the skeleton. Scores are provisional. CPU scoring uses `embreex` from
-`requirements.txt` for mesh ray queries.
+`repairs`. Rig and GLB responses include `quality.skin` with the fraction of
+vertices using fallback weights, proxy and solve failure counts, and sampled
+stretch and cross-influence measurements. These checks can lower confidence.
+The Python client warns on low confidence and still saves the result. Thresholds
+are provisional. CPU ray queries use `embreex` from `requirements.txt`.
 
 Inputs may be `.glb` or `.gltf`. Local CLI input can reference adjacent resources; server uploads and the Python client require embedded geometry buffers, since only one file is sent. Embed images as well for a self-contained result. Existing skins are ignored during generation. Only triangle geometry is processed (triangle strips/fans are triangulated); points and lines are ignored during inference, and files without triangles are rejected. Geometry I/O is native Python/NumPy/SciPy (`src/rig_package/glb_io`) — Blender (`bpy`) is not required, and FBX is not supported (convert FBX to GLB first). Draco/meshopt-compressed GLBs and the `EXT_mesh_gpu_instancing` extension are not supported; expand instances before importing.
 
@@ -285,7 +287,7 @@ WebSocket API take those and `output`, the result format:
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `--skeleton-only` (WebSocket `skeleton_only`) | false | Stop at the skeleton EOS and export JSON. Skips Skin VAE conditioning, skin token generation, weight decoding and interpolation. |
+| `--skeleton-only` (WebSocket `skeleton_only`) | false | Export JSON and skip skinning. Online GPU decoding always stops at the skeleton EOS. |
 | `--num-samples` (WebSocket `num_samples`) | 1 | The server accepts only 1 for compatibility. The offline demo can still generate multiple samples. |
 | `--seed` (WebSocket: `seed`) | random | Seed for point sampling, in `[0, 2**63)`. Without it a random seed is printed by the CLI/client and returned in every server `done` message. Exact rig reproducibility also depends on deterministic kernels, the execution path and batching, as described above. |
 | `--output-format` (WebSocket: `output`) | `rig` | What the server sends: `rig`, a rig payload that the client turns into the uploaded file with the skeleton and skin added (see [Server Results: Rig Payloads](#server-results-rig-payloads)); or `glb`, the server's skinned-mesh-only GLB, served only with `SKINTOKENS_ENABLE_GLB_OUTPUT=1`. |
@@ -344,8 +346,8 @@ The current server sends one `done` message followed by one binary message.
 
 ```
 server -> {"stage": "done", "num_samples": 1, "payload_sizes": [1200],
-           "payload_size": 1200, "format": "skeleton", "seed": 7, …}
-server -> <binary: UTF-8 skeleton JSON>
+           "payload_size": 1200, "format": "rig", "seed": 7, …}
+server -> <binary rig payload>
 ```
 
 - With `"accept_result_chunks": true`, rig results larger than 256 KiB include
@@ -435,6 +437,9 @@ names with the `SKINTOKENS_` prefix removed.
 `MAX_UPLOAD_MB` is measured in MiB (1 MiB = 1,048,576 bytes).
 `INPUT_MAX_NODES`, `INPUT_MAX_VERTICES`, `INPUT_MAX_FACES`,
 `INPUT_MAX_MESH_INSTANCES`, and `INPUT_MAX_PRIMITIVES` are geometry counts.
+CPU skinning uses the same cumulative vertex and triangle limits as upload
+validation. Compose defaults both to 1,000,000. Large connected components
+use a simplified diffusion graph followed by smoothing on the input mesh.
 The response also includes `MAX_NUM_SAMPLES`, `HEADER_TIMEOUT_SEC`,
 `UPLOAD_TIMEOUT_SEC`, and `MAX_QUEUE`. Use `/health` for
 current admission status and total admission capacity (`max_admitted`).

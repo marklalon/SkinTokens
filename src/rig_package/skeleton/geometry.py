@@ -16,19 +16,22 @@ def unit(v):
     return v / np.maximum(norm(v)[..., None], 1e-12)
 
 
-def nearest_bones(points, joints, parents):
+def nearest_bones(points, joints, parents, check=None):
     """Exact point-to-segment distances. Bound scratch space for long decodes."""
     start = parents[1:]
     length2 = norm(joints[1:] - joints[start]) ** 2
     distances, owners = [], []
     block_size = max(1, 300_000 // len(start))
     for i in range(0, len(points), block_size):
+        if check is not None:
+            check()
         block = points[i:i + block_size]
         d2 = cdist(block, joints, "sqeuclidean")
         a = d2[:, start]
         dot = (a + length2 - d2[:, 1:]) * 0.5
         t = np.clip(dot / np.maximum(length2, 1e-20), 0, 1)
         segment = a + t * (t * length2 - 2 * dot)
+        segment[:, length2 == 0] = np.inf
         best = segment.argmin(axis=1)
         distances.append(np.sqrt(np.maximum(segment[np.arange(len(block)), best], 0)))
         owners.append(best + 1)

@@ -316,7 +316,8 @@ async def _run(args) -> None:
                             print(f"[client] seed {message['seed']} (pass --seed to reproduce)")
                         quality = message.get("quality") or {}
                         if quality.get("confidence") == "low":
-                            print("[client] Low confidence. Check the skeleton before use.",
+                            review = "skeleton" if skeleton_only else "skeleton and skin weights"
+                            print(f"[client] Low confidence. Check the {review} before use.",
                                   ", ".join(quality.get("warnings", [])))
                         # The result frame with every sample follows the done message
                         continue

@@ -1,0 +1,140 @@
+"""Screened Laplacian solves. Keep only four influences per output row."""
+import numpy as np
+from scipy.sparse import csr_matrix, diags
+from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import splu
+
+from ..glb_io import SparseSkin
+from .mesh import adjacency
+
+
+# Estimate two factors with fill-in, indices and work space. This controls
+# proxy resolution, never admission of the input mesh.
+_FACTOR_BYTES = 64 * 1024**2
+_BYTES_PER_ENTRY = 32 * 16
+
+
+def _proxy(points, graph, budget, check):
+    """Aggregate only vertices connected *inside* the same voxel.
+
+    This is called on one connected component. Increasing the cell width
+    eventually puts the whole component in a single cell.
+    """
+    origin = points.min(0)
+    extent = float(np.ptp(points, axis=0).max())
+    cells = max(1, int(np.sqrt(budget / 7)))
+    edges = graph.tocoo()
+    while True:
+        check()
+        cell = np.minimum(((points - origin) * (cells / extent)).astype(np.int32), cells - 1)
+        key = (cell[:, 0] * cells + cell[:, 1]) * cells + cell[:, 2]
+        local = key[edges.row] == key[edges.col]
+        inside = csr_matrix((edges.data[local], (edges.row[local], edges.col[local])),
+                            shape=graph.shape)
+        count, labels = connected_components(inside, directed=False)
+        entries = count
+        if count <= budget:
+            assign = csr_matrix((np.ones(len(points)), (np.arange(len(points)), labels)),
+                                shape=(len(points), count))
+            coarse = (assign.T @ graph @ assign).tocsr()
+            coarse.setdiag(0)
+            coarse.eliminate_zeros()
+            entries += coarse.nnz
+            if entries <= budget:
+                break
+        cells = max(1, min(cells - 1, int(cells * np.sqrt(budget / entries) * .9)))
+    # A proxy edge combines a strip of fine edges acting in parallel.
+    coarse.data /= np.sqrt(len(points) / count)
+    return coarse, assign, labels
+
+
+def _retain(skin, rows, group, values):
+    """Merge one group (joint IDs in ascending order) with previous winners."""
+    values = np.where(np.isfinite(values), values, 0).clip(0, 1)
+    weights = np.column_stack((skin.weights[rows], values))
+    order = np.argsort(-weights, axis=1, kind="stable")[:, :4]
+    ids = np.column_stack((skin.ids[rows], np.broadcast_to(group, values.shape)))
+    skin.weights[rows] = np.take_along_axis(weights, order, axis=1)
+    skin.ids[rows] = np.take_along_axis(ids, order, axis=1)
+
+
+def _solve(points, graph, heat, owners, rows, skin, budget, check):
+    coarse, assign, labels = graph, None, None
+    if graph.nnz + len(rows) > budget:
+        coarse, assign, labels = _proxy(points, graph, budget, check)
+    active = np.flatnonzero(heat)
+    joints = np.unique(owners[active])
+    sources = csr_matrix((heat[active], (active, owners[active])),
+                         shape=(len(rows), int(joints[-1]) + 1))
+    rhs = sources if assign is None else (assign.T @ sources).tocsr()
+    diagonal = coarse.astype(float, copy=False).sum(1).A1 + rhs.sum(1).A1
+    matrix = diags(diagonal, format="csc") - coarse.tocsc()
+    check()
+    try:
+        factor = splu(matrix, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.)
+    except RuntimeError:
+        return False
+    if assign is not None:
+        inverse = (1 / (graph.sum(1).A1 + heat)).astype(np.float32)
+    for start in range(0, len(joints), 8):
+        check()
+        group = joints[start:start + 8]
+        try:
+            weights = factor.solve(rhs[:, group].toarray(order="F"))
+        except RuntimeError:
+            skin.weights[rows] = 0
+            return False
+        if assign is not None:
+            # Prolong and relax on the original triangles to soften cell edges.
+            weights = weights.astype(np.float32)[labels]
+            source = sources[:, group].astype(np.float32).toarray()
+            for _ in range(5):
+                check()
+                update = graph @ weights
+                update += source
+                update *= inverse[:, None]
+                weights += .75 * (update - weights)
+        for i in range(0, len(rows), 65536):
+            check()
+            _retain(skin, rows[i:i + 65536], group, weights[i:i + 65536])
+    return True
+
+
+def diffuse(mesh, owners, heat, check):
+    graph = adjacency(mesh, check)
+    count, labels = connected_components(graph, directed=False)
+    n = len(labels)
+    skin = SparseSkin(np.zeros((n, 4), np.int32), np.zeros((n, 4), np.float32))
+    active = heat > 0
+    lower = np.full(count, owners.max() + 1, np.int32)
+    upper = np.full(count, -1, np.int32)
+    np.minimum.at(lower, labels[active], owners[active])
+    np.maximum.at(upper, labels[active], owners[active])
+
+    # A single heat owner gives the exact constant solution, even on vertices
+    # without line of sight. Leave entirely unheated components for transfer.
+    rigid = (lower == upper)[labels]
+    skin.ids[rigid, 0] = lower[labels[rigid]]
+    skin.weights[rigid, 0] = 1
+    mixed = np.flatnonzero((lower < upper)[labels])
+    if not len(mixed):
+        return skin, labels, 0, 0
+    budget = max(1, _FACTOR_BYTES // _BYTES_PER_ENTRY)
+    order = mixed[np.argsort(labels[mixed], kind="stable")]
+    boundaries = np.flatnonzero(np.r_[True, np.diff(labels[order]) != 0, True])
+    entries = np.r_[0, (1 + np.diff(graph.indptr)[order]).cumsum()][boundaries]
+    proxies = failed = start = 0
+    while start < len(boundaries) - 1:
+        check()
+        # Pack whole independent components in one block diagonal solve.
+        end = np.searchsorted(entries, entries[start] + budget, side="right") - 1
+        if end == start:
+            end += 1
+            proxies += 1
+        rows = order[boundaries[start]:boundaries[end]]
+        block = graph if len(rows) == n and count == 1 else graph[rows][:, rows]
+        if not _solve(mesh.vertices[rows], block, heat[rows], owners[rows],
+                      rows, skin, budget, check):
+            failed += 1
+        start = end
+    return skin, labels, proxies, failed

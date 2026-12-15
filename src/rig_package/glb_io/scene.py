@@ -184,7 +184,7 @@ class Scene:
                 count = element_count(accessors[prim['attributes']['POSITION']]['count'])
                 vertices += count
                 elements = element_count(accessors[prim['indices']]['count']) if 'indices' in prim else count
-                faces += elements if prim.get('mode', 4) != 4 else elements // 3
+                faces += max(0, elements - 2) if prim.get('mode', 4) != 4 else elements // 3
             check_limit(vertices, limits.max_vertices, 'vertex count')
             check_limit(faces, limits.max_faces, 'triangle count')
 

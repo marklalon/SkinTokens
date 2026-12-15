@@ -7,7 +7,7 @@ the GPU, the CPU stages of other requests run beside it:
 1. ``prepare`` (here, a CPU worker): parse the upload, transform it and sample
    the point clouds the model is conditioned on.
 2. ``infer`` (:mod:`src.server.pipeline`): generate skeleton candidates.
-3. ``export`` (here): score, repair and export one skeleton on the CPU mesh.
+3. ``export`` (here): score, repair, optionally skin and export one rig.
 
 What a stage hands to the next crosses the gateway as pickled bytes (see
 :func:`pack`), which the gateway forwards without unpickling.
@@ -102,11 +102,12 @@ def _predictions(candidates, mesh, cancellation, request_id):
         result, repairs = repair(surface, original, ranked, check)
         quality = result.quality(repairs)
         logger.info("[%s] candidate=%d quality=%s", request_id, result.index, quality)
-        yield Prediction(result.asset, index=result.index, quality=quality)
+        yield Prediction(result.asset, index=result.index, quality=quality), surface
 
 
 def select_candidate(candidates: list[Candidate], mesh) -> Prediction:
-    return next(_predictions(candidates, mesh, Cancellation(), "-"))
+    prediction, _ = next(_predictions(candidates, mesh, Cancellation(), "-"))
+    return prediction
 
 
 def _load_input(source, limits):
@@ -328,7 +329,7 @@ def load(options: Optional[dict] = None) -> dict:
         torch.set_num_threads(int(threads))
     state.candidate_count = options.get("candidate_count", config.candidate_count(config.BATCH_SLOTS))
     state.transform = Transform.parse(**options["predict_transform"])
-    return {"stages": sorted(STAGES), "output_formats": ["skeleton"]}
+    return {"stages": sorted(STAGES), "output_formats": [*config.OUTPUT_FORMATS, "skeleton"]}
 
 
 def run_job(params: dict, payload: Any, cancellation: Cancellation, progress=None):
@@ -365,11 +366,19 @@ def run_job(params: dict, payload: Any, cancellation: Cancellation, progress=Non
         del payload
         scene, mesh = unpack(context)
         cancellation.raise_if_cancelled()
-        if not gen.skeleton_only:
-            raise GenerationError("procedural skinning is unavailable; request skeleton_only=true")
         reporter.report(85, "scoring skeletons")
-        for prediction in _predictions(unpack(preds_data), mesh, cancellation, request_id):
+        for prediction, surface in _predictions(unpack(preds_data), mesh, cancellation, request_id):
             try:
+                if not gen.skeleton_only:
+                    import numpy as np
+                    from src.rig_package import skinning
+
+                    reporter.report(85, "computing skin weights")
+                    ends = np.cumsum([part.vertex_count for part in scene.instances])
+                    prediction.skin, stats = skinning.bind(
+                        prediction.asset, surface, ends, cancellation.raise_if_cancelled)
+                    skinning.quality.attach(prediction.quality, stats)
+                    logger.info("[%s] candidate=%d skin=%s", request_id, prediction.index, stats)
                 output, = STAGES["export"]([prediction], gen, request_id, cancellation,
                                            reporter.report, scene=scene)
             except GenerationError as exc:
@@ -378,7 +387,9 @@ def run_job(params: dict, payload: Any, cancellation: Cancellation, progress=Non
                 continue
             reporter.report(100, "complete")
             return [(output, {"quality": prediction.quality})]
-        raise GenerationError("no exportable skeleton candidates")
+        if gen.skeleton_only:
+            raise GenerationError("no exportable skeleton candidates")
+        raise GenerationError("no candidate produced an exportable skinned rig")
     raise ValueError(f"unknown CPU stage {stage!r}")
 
 
