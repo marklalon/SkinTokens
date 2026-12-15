@@ -44,11 +44,11 @@ def character_scene(scene, check):
     return body, np.repeat(fixed, sizes)
 
 
-def restore_static(rig, scene, static):
+def restore_static(rig, scene, static, *, auto_ground=True):
     """Reinsert excluded rows after alignment, preserving the upload layout."""
     shape = (len(static), rig.ids.shape[1])
     ids = np.zeros(shape, rig.ids.dtype)
     weights = np.zeros(shape, rig.weights.dtype)
     ids[~static], weights[~static] = rig.ids, rig.weights
-    offset = np.array([0., -scene.vertices()[:, 1].min(), 0.])
+    offset = np.array([0., -scene.vertices()[:, 1].min(), 0.]) if auto_ground else rig.offset
     return replace(rig, ids=ids, weights=weights, offset=offset)

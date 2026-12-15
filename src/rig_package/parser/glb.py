@@ -341,11 +341,15 @@ def _aligned_joints(source_asset, scene, max_points=None):
     return target_vertices, target_joints, T
 
 
-def skeleton_json(asset: Asset, scene: Scene, auto_ground: bool = False) -> bytes:
-    """World-space joint heads in glTF coordinates, without skin or geometry."""
+def skeleton_json(asset: Asset, scene: Scene, auto_ground: bool = False, *,
+                  ground_scene: Optional[Scene] = None) -> bytes:
+    """Align to the character and optionally ground against the full glTF scene."""
     vertices, joints, _ = _aligned_joints(asset, scene)
     if auto_ground:
-        joints[:, 2] -= vertices[:, 2].min()
+        # Alignment uses Z up. The original scene (including static props) is Y up.
+        floor = (vertices[:, 2].min() if ground_scene is None or ground_scene is scene
+                 else ground_scene.vertices()[:, 1].min())
+        joints[:, 2] -= floor
     if not np.isfinite(joints).all():
         raise GenerationError("non-finite aligned skeleton")
     return json.dumps({

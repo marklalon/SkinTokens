@@ -74,6 +74,7 @@ def _sample(vertices, faces, probes):
 
 class Surface:
     def __init__(self, mesh, *, species=None):
+        self.region = None
         tags = {tag.strip().casefold() for tag in (species or "").split(",")}
         self.fluttering = tags == {"winged", "fluttering"}
         vertices = np.ascontiguousarray(mesh.vertices, np.float32)

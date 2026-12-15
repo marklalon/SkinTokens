@@ -121,6 +121,28 @@ missing branches from a supported wing fork. The repair log identifies
 these edits as `complete_legs`, `complete_panels` and `mirror_fan`. Fused wings
 with no predicted fork on either side still depend on the model.
 
+The server and `demo.py` automatically check for four standing legs under
+an extra pair of outstretched arms or wings. This requires no `species` tag.
+Two horizontal cross sections must show stable left/right pairs at two
+distinct positions along the body. The detector assumes Z up and X lateral
+in model space. Folded wings, raised feet and rotated poses can miss this check.
+
+With at least two batch slots, the detector reserves half the rows (rounded
+down) for a cropped body view. The default batch has two full views and two
+body views. The model decodes all four together. Only full views can be
+exported. A body view can supply missing leg branches at a nearby trunk
+joint (`merge_regional_legs`). A third cross section can guide the last joint
+of a short shin. Overlapping terminal tail chains can be reduced to one
+(`prune_overlapping_tail`). The CPU binds the original mesh and limits leg
+weights on the lateral limbs. Severe stretch triggers a comparison with
+another complete rig from the same batch when available.
+
+The server reports `quality.regional_legs` on detected meshes. A value of
+four requires four matched legs and bilateral extension past the crop.
+If no complete skeleton is available, check `incomplete_regional_coverage`
+in the warnings. Slots 0 and 1 keep single-view inference. For detected
+meshes, the offline CLI runs one skeleton batch per requested output.
+
 Each verified independent wing panel takes weights only from its own
 branch. The assignment includes both layers of a double-sided membrane and
 all UV seam copies. Forewings and hindwings can rotate independently.

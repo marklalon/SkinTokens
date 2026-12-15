@@ -3,8 +3,8 @@ import numpy as np
 
 from src.errors import GenerationError
 from . import quality
-from .binding import (isolate_wings, limit_solid_spill, limit_wall_spill, panel_sources, prune,
-                      share_overlapping_tips, sources, transfer)
+from .binding import (isolate_supports, isolate_wings, limit_solid_spill, limit_wall_spill,
+                      panel_sources, prune, share_overlapping_tips, sources, transfer)
 from .diffusion import diffuse
 from .mesh import build_mesh
 
@@ -28,6 +28,8 @@ def bind(asset, surface, ends, check):
     share_overlapping_tips(skin, mesh.vertices, asset.joints, asset.parents, check)
     limit_wall_spill(skin, mesh.vertices, asset.joints, asset.parents, surface, check)
     isolate_wings(skin, panels, owners, asset, surface)
+    if surface.region is not None:
+        isolate_supports(skin, mesh, components, asset, surface.region, check)
     order = np.argsort(-skin.weights, axis=1, kind="stable")
     skin.ids = np.take_along_axis(skin.ids, order, axis=1)
     skin.weights = np.take_along_axis(skin.weights, order, axis=1)

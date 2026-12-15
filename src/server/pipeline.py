@@ -343,10 +343,10 @@ def _decode_transformers(vertices, normals, cls, reporter):
     return [row.output_ids.cpu().numpy() for row in rows]
 
 
-def _candidate(index, ids):
+def decode_candidate(model, index, ids):
     """TokenizerPart emits a root first, then each parent before its children."""
     try:
-        result = state.model.detokenize_skeleton(ids)
+        result = model.detokenize_skeleton(ids)
         if result is None:
             raise GenerationError("undecodable skeleton")
         joints = np.asarray(result.joints)
@@ -395,7 +395,7 @@ def run_job(params: dict, payload: bytes, cancellation: Cancellation, progress=N
     candidates = []
     for i, tokens in enumerate(ids):
         cancellation.raise_if_cancelled()
-        candidate = _candidate(i, tokens)
+        candidate = decode_candidate(state.model, i, tokens)
         if candidate.error is not None:
             logger.warning("[%s] candidate=%d failed: %s", request_id, i, candidate.error)
         candidates.append(candidate)

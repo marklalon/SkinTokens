@@ -91,7 +91,8 @@ from src.rig_package.skeleton.repair import complete_prediction, split_mirrored_
 from src.model import decode_attention
 from src.model.grammar import enable_cuda_deferred_stop
 from src.server import config as server_config
-from src.server.pipeline import _get_fast_decode_compile_config, _set_llm_attention
+from src.server.pipeline import _get_fast_decode_compile_config, _set_llm_attention, decode_candidate
+from src.server import stages
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
@@ -178,6 +179,47 @@ def sample_output_path(out_path: Path, sample_idx: int, num_samples: int) -> Pat
     return out_path.with_name(f"{out_path.stem}_{sample_idx}{out_path.suffix}")
 
 
+def _regional_rigs(path, output, seed, num_samples, auto_ground, skeleton_only,
+                   species, generate_kwargs):
+    """Use the same global and body views as the server, once per requested rig."""
+    count = server_config.candidate_count(server_config.BATCH_SLOTS)
+    if count < 2:
+        return []
+    scene = load_scene(path)
+    cancel = stages.Cancellation()
+    paths = []
+    for i in range(num_samples):
+        sample_seed = seed if i == 0 else derive_seed(seed, i)
+        prepared = stages.prepare_batch(scene, str(path), sample_seed, transform, count,
+                                        cancel, path.name, regional_only=True)
+        if prepared is None:
+            return []
+        inputs, context = prepared
+        started = time.perf_counter()
+        with seeded_rng(sample_seed), torch.inference_mode():
+            rows = model.generate(torch.from_numpy(inputs.vertices).to(model.device),
+                                  torch.from_numpy(inputs.normals).to(model.device),
+                                  cls=inputs.cls, only_ids=True, skeleton_only=True,
+                                  **generate_kwargs)
+            candidates = [decode_candidate(model, k, row.output_ids.cpu().numpy())
+                          for k, row in enumerate(rows)]
+        print(f"[PROFILE] Regional inference for {path.name}: {time.perf_counter() - started:.3f}s")
+        gen = server_config.GenParams(seed=sample_seed, species=species, output="glb",
+                                      skeleton_only=skeleton_only)
+        data, meta = stages.export_best(context, candidates, gen,
+                                        stages.ProgressReporter(path.name, cancel),
+                                        auto_ground=auto_ground)
+        print(f"[postprocess] {', '.join(meta['quality']['repairs'])}")
+        target = sample_output_path(output, i, num_samples)
+        if skeleton_only:
+            target = target.with_suffix(".json")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        print(f"[OK] Exported: {target}")
+        paths.append(target)
+    return paths
+
+
 def run_rig(
     filepaths: List[Path],
     output_paths: List[Path],
@@ -257,6 +299,11 @@ def run_rig(
             torch.cuda.synchronize(device)
 
     for i in tqdm(range(len(dataset))):
+        regional = _regional_rigs(filepaths[i], output_paths[i], seed, num_samples,
+                                  auto_ground, skeleton_only, species, generate_kwargs)
+        if regional:
+            results_out.extend(regional)
+            continue
         # Every file is seeded on its own, so a file's result does not depend
         # on which other files are in the run.
         with seeded_rng(seed):

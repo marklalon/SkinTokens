@@ -76,9 +76,10 @@ def seeded_rng(seed: int | None):
             torch.cuda.set_rng_state_all(cuda_states)
 
 
-def sample_point_clouds(asset, sampler, seed: int, num_samples: int) -> Tuple[Tensor, Tensor]:
+def sample_point_clouds(asset, sampler, seed: int, num_samples: int, *,
+                        start_index: int = 0) -> Tuple[Tensor, Tensor]:
     """Draw ``num_samples`` point clouds from ``asset`` (already transformed),
-    cloud ``i`` under ``derive_seed(seed, i)``.
+    cloud ``i`` under ``derive_seed(seed, start_index + i)``.
 
     Returns ``(vertices, normals)``, each ``(num_samples, P, 3)`` float32.
     """
@@ -91,7 +92,7 @@ def sample_point_clouds(asset, sampler, seed: int, num_samples: int) -> Tuple[Te
     if isinstance(sampler, SamplerMix) and not asset.vertex_groups:
         options["regions"] = sampling_regions(asset.vertices, asset.faces)
     vertices, normals = [], []
-    for i in range(num_samples):
+    for i in range(start_index, start_index + num_samples):
         with seeded_rng(derive_seed(seed, i)):
             res = sampler.sample(asset=asset, **options)
         if res.sampled_vertices is None or res.sampled_normals is None:

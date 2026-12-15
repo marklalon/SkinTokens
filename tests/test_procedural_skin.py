@@ -505,7 +505,7 @@ def test_separate_primitive_excluded_from_input_skeleton_and_both_glb_paths():
     b = Builder()
     body = {"attributes": {"POSITION": b.accessor(asset.vertices, "VEC3", bounds=True)},
             "indices": b.accessor(asset.faces.ravel(), "SCALAR", component=5125)}
-    verts = np.array([[1.4, 0, 0], [1.42, 0, 0], [1.4, 1, 0]])
+    verts = np.array([[1.4, 0, 0], [1.42, -.25, 0], [1.4, 1, 0]])
     prop = {"attributes": {"POSITION": b.accessor(verts, "VEC3", bounds=True)}}
     b.data.update(meshes=[{"primitives": [prop, body]}], nodes=[{"mesh": 0}],
                   scenes=[{"nodes": [0]}])
@@ -524,6 +524,15 @@ def test_separate_primitive_excluded_from_input_skeleton_and_both_glb_paths():
     assert not rig.weights[:3].any() and np.all(rig.weights[3:].sum(1) == 65535)
     skeleton, _ = export(data, skeleton_only=True)
     np.testing.assert_allclose(rig.joints, json.loads(skeleton)["joints"])
+    # The offline CLI aligns to the body but grounds both formats on the prop.
+    np.testing.assert_allclose(rig.offset, [0, .25, 0])
+    for ground in (True, False):
+        reporter = stages.ProgressReporter("-", Cancellation())
+        result, _ = stages.export_best((scene, mesh, moving, static), candidates,
+                                       stages.GenParams(seed=42, skeleton_only=True),
+                                       reporter, auto_ground=ground)
+        expected = rig.joints + rig.offset if ground else rig.joints
+        np.testing.assert_allclose(json.loads(result)["joints"], expected)
     assert rig.joints[:, 0].max() < 1.4
     glb, _ = export(data, output="glb")
     assert build_glb(scene, payload) == glb

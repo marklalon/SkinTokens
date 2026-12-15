@@ -6,6 +6,7 @@ from scipy.spatial import cKDTree
 from ..skin_interp import select_top_k
 from ..skeleton.completion import panel_branches, wing_groups
 from ..skeleton.geometry import nearest_bones, norm, unit
+from ..skeleton.regions import branches
 
 
 def _smoothstep(t):
@@ -411,6 +412,68 @@ def isolate_wings(skin, panels, owners, asset, surface):
         rows = np.flatnonzero((remap[skin.ids] != skin.ids).any(1))
         if len(rows):
             skin.ids[rows], skin.weights[rows] = _merge(remap[skin.ids[rows]], skin.weights[rows])
+
+
+def isolate_supports(skin, mesh, components, asset, region, check):
+    """Return leg spill on outstretched limbs to the leg's torso attachment."""
+    x, _, z = mesh.vertices.T
+    x = x - region.center
+    h = (z - region.floor) / region.height
+    labels = components.labels
+    # Detached feathers can extend well inside the crop at the shoulder.
+    # Never classify an entire connected body as a wing.
+    outer = np.zeros(len(components.size), bool)
+    outer[labels[abs(x) > region.half_width]] = True
+    outer[labels[h < .25]] = False
+    detached = outer[labels]
+    legs = branches(region, asset.joints, asset.parents)
+    for (pair, side), ids in legs.items():
+        check()
+        limb = np.zeros(asset.J, bool)
+        limb[ids] = True
+        offset = region.pairs[pair, 0]
+        # Blend across the midline and around the shoulder on continuous
+        # meshes. Keep the lower leg and toes unrestricted on their own side.
+        keep = np.minimum((side * x / offset + .4) / .8, (.72 - h) / .16)
+        keep = np.minimum(keep, (region.half_width - abs(x)) / (.2 * region.half_width))
+        keep[detached] = 0
+        keep[(h < .25) & (side * x > 0)] = 1
+        rows = np.flatnonzero((keep < 1) & limb[skin.ids].any(axis=1))
+        for start in range(0, len(rows), 32768):
+            check()
+            block = rows[start:start + 32768]
+            old = skin.ids[block]
+            weights = skin.weights[block]
+            moved = weights * limb[old] * (1 - _smoothstep(keep[block, None]))
+            anchor = np.full(len(block), asset.parents[ids[0]], dtype=old.dtype)
+            new, values = _merge(np.column_stack((old, anchor)),
+                                 np.column_stack((weights - moved, moved.sum(1))))
+            skin.ids[block] = new
+            skin.weights[block] = values / values.sum(axis=1, keepdims=True)
+
+    # Tiny feather cards straddling the shoulder can shear when only one
+    # corner follows a leg. Share one blend per card, preserving wing panels.
+    cards = components.cards & ~components.independent & ~outer
+    if not legs or not cards.any():
+        return
+    leg_ids = np.concatenate(list(legs.values()))
+    affected = (np.isin(skin.ids, leg_ids) & (skin.weights > .001)).any(axis=1)
+    cards &= np.bincount(labels[affected], minlength=len(cards)) > 0
+    rows = np.flatnonzero(cards[labels])
+    if not len(rows):
+        return
+    rows = rows[np.argsort(labels[rows])]
+    starts = np.r_[0, 1 + np.flatnonzero(np.diff(labels[rows])), len(rows)]
+    for start in range(0, len(starts) - 1, 1024):
+        check()
+        bounds = starts[start:start + 1025]
+        block = rows[bounds[0]:bounds[-1]]
+        group = np.repeat(np.arange(len(bounds) - 1), np.diff(bounds))
+        total = np.zeros((len(bounds) - 1, asset.J), np.float32)
+        np.add.at(total, (group[:, None], skin.ids[block]), skin.weights[block])
+        ids, weights = select_top_k(total, 4)
+        skin.ids[block] = ids[group]
+        skin.weights[block] = (weights / weights.sum(axis=1, keepdims=True))[group]
 
 
 def sources(asset, mesh, surface, check):

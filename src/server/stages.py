@@ -91,23 +91,50 @@ class Prediction:
 
 def _predictions(candidates, mesh, cancellation, request_id, species=None):
     """Compare repaired candidates, retaining the same-batch export fallbacks."""
-    from src.rig_package.skeleton.scoring import rank, score_appendages
+    from src.rig_package.skeleton.scoring import evaluate, finalize, rank, score_appendages
     from src.rig_package.skeleton.repair import finish_wings, repair
+    from src.rig_package.skeleton import regions
 
     check = cancellation.raise_if_cancelled
+    region = (getattr(mesh, "meta", None) or {}).get("region")
+    if region:
+        local = list(regions.donors(region, (c for c in candidates if c.index >= region.global_count)))
+        candidates = [c for c in candidates if c.index < region.global_count]
     surface, ranked, excluded = rank(mesh, candidates, check, species=species)
+    surface.region = region
     # Keep a fixed set of reference peers for every repair. Only the final
     # ranking depends on the repaired candidates and appendage evidence.
     repaired = [repair(surface, original, ranked, check) for original in ranked]
+    if region:
+        for i, (original, edits) in enumerate(repaired.copy()):
+            check()
+            # Prune before branching into the base and grafted candidates.
+            # delete_joints replaces the skeleton arrays on this copy.
+            base = dataclasses.replace(original.asset)
+            if regions.prune_overlap(region, base):
+                edits = [*edits, "prune_overlapping_tail"]
+                result = finalize(surface, evaluate(surface, original.index, base), ranked)
+                repaired[i] = (result, edits)
+            asset = regions.complete(region, base, local)
+            if asset is not base:
+                result = finalize(surface, evaluate(surface, original.index, asset), ranked)
+                repaired.append((result, [*edits, "merge_regional_legs"]))
     check()
     score_appendages(surface, [result for result, _ in repaired])
-    repaired.sort(key=lambda pair: pair[0].key)
+    if region:
+        for result, _ in repaired:
+            result.parts["regional_legs"] = regions.coverage(region, result.asset)
+            if result.parts["regional_legs"] < 4:
+                result.warnings.append("incomplete_regional_coverage")
+    repaired.sort(key=lambda pair: (-pair[0].parts.get("regional_legs", 0), pair[0].key))
     logger.debug("[%s] skeleton ranking=%s excluded=%s", request_id,
                  [(r.index, r.score, r.parts) for r, _ in repaired], excluded)
     for result, repairs in repaired:
         check()
         asset = finish_wings(result.asset, surface, repairs)
         quality = result.quality(repairs)
+        if region:
+            quality["regional_legs"] = result.parts["regional_legs"]
         logger.info("[%s] candidate=%d quality=%s", request_id, result.index, quality)
         yield Prediction(asset, index=result.index, quality=quality), surface
 
@@ -134,18 +161,27 @@ def prepare_inputs(source, params: GenParams, request_id: str,
     Returns ``(InferInput, (scene, normalized mesh, body, static mask))`` on the CPU side,
     so export need not parse the file again.
     """
-    from src.data.seeding import sample_point_clouds, seeded_rng
     from src.rig_package.glb_io import InputLimits
-    from src.rig_package.info.asset import Asset
-    from src.rig_package.parser.glb import GlbParser
-    from .geometry import character_scene
 
     cancellation.raise_if_cancelled()
     if progress_callback:
         progress_callback(5, "building dataset")
 
-    transform = state.transform
     scene = _load_input(source, InputLimits.from_env())
+    path = source.name if isinstance(source, Upload) else str(source)
+    return prepare_batch(scene, path, params.seed, state.transform, state.candidate_count,
+                         cancellation, request_id)
+
+
+def prepare_batch(scene, path, seed, transform, count, cancellation, request_id,
+                  *, regional_only=False):
+    """Shared by the server and the offline CLI's regional skeleton pass."""
+    from src.data.seeding import sample_point_clouds, seeded_rng
+    from src.rig_package.skeleton.regions import body_view
+    from src.rig_package.info.asset import Asset
+    from src.rig_package.parser.glb import GlbParser
+    from .geometry import character_scene
+
     body, static = character_scene(scene, cancellation.raise_if_cancelled)
     # The model only sees normals at its sampled points (the export copies
     # the file's own). When the transform moves the vertices, normals are
@@ -154,19 +190,31 @@ def prepare_inputs(source, params: GenParams, request_id: str,
     # The class the model is conditioned on (the dataset key the dataloader
     # path used to derive it from).
     asset.cls = "articulation"
-    asset.path = source.name if isinstance(source, Upload) else str(source)
+    asset.path = path
     cancellation.raise_if_cancelled()
 
-    with seeded_rng(params.seed):
+    with seeded_rng(seed):
         transform.apply(asset=asset, sample=False)
     cancellation.raise_if_cancelled()
 
-    # One cloud per sample (the transform's own single cloud is not drawn).
-    vertices, normals = sample_point_clouds(asset, transform.sampler,
-                                            params.seed, state.candidate_count)
     # Keep the normalized geometry on CPU for alignment with the input scene.
     mesh = Asset.from_data(vertices=asset.vertices, faces=asset.faces,
                            cls=asset.cls, path=asset.path)
+    view = body_view(mesh, (count + 1) // 2) if count >= 2 else None
+    if regional_only and view is None:
+        return None
+    full = view[0].global_count if view else count
+    vertices, normals = sample_point_clouds(asset, transform.sampler, seed, full)
+    if view:
+        import torch
+        region, proxy = view
+        cancellation.raise_if_cancelled()
+        local_v, local_n = sample_point_clouds(proxy, transform.sampler, seed,
+                                               count - full, start_index=full)
+        vertices = torch.cat((vertices, local_v))
+        normals = torch.cat((normals, local_n))
+        mesh.meta = {"region": region}
+        logger.info("[%s] regional inference global=%d body=%d", request_id, full, count - full)
     infer_input = InferInput(vertices=vertices.numpy(), normals=normals.numpy(),
                              cls=asset.cls)
     return infer_input, (scene, mesh, body, static)
@@ -229,7 +277,7 @@ def _report_sample_progress(progress_callback, sample_count: int, sample_idx: in
 def export_samples(preds: list, params: GenParams, request_id: str,
                    cancellation: Cancellation, progress_callback,
                    tmp_output_dir: Optional[Path] = None, scene=None,
-                   source=None, body=None, static=None) -> list[bytes]:
+                   source=None, body=None, static=None, auto_ground=None) -> list[bytes]:
     """Stage 3 (CPU): export each predicted asset in the ``params.output``
     format, a rig payload or a GLB (sample ``i`` under
     ``derive_seed(params.seed, i)``: the rig transfer subsamples points).
@@ -266,7 +314,7 @@ def export_samples(preds: list, params: GenParams, request_id: str,
         assert asset is not None
         if params.skeleton_only:
             with seeded_rng(derive_seed(params.seed, candidate_index)):
-                outputs.append(skeleton_json(asset, body))
+                outputs.append(skeleton_json(asset, body, bool(auto_ground), ground_scene=scene))
             _report_sample_progress(progress_callback, sample_count, sample_idx, "exported")
             continue
         skin = getattr(pred, "skin", None)
@@ -280,11 +328,11 @@ def export_samples(preds: list, params: GenParams, request_id: str,
                 skin=skin,
                 group_per_vertex=GROUP_PER_VERTEX,
                 # Shift the whole scene so its bottom sits at Z=0.
-                auto_ground=True,
+                auto_ground=auto_ground is not False,
             )
         if static is not None:
             from .geometry import restore_static
-            rig = restore_static(rig, scene, static)
+            rig = restore_static(rig, scene, static, auto_ground=auto_ground is not False)
         if params.output == "rig":
             outputs.append(encode_rig_payload(scene, rig))
         else:
@@ -378,35 +426,54 @@ def run_job(params: dict, payload: Any, cancellation: Cancellation, progress=Non
     if stage == "export":
         context, preds_data = payload
         del payload
-        scene, mesh, body, static = unpack(context)
-        cancellation.raise_if_cancelled()
-        reporter.report(85, "scoring skeletons")
-        for prediction, surface in _predictions(unpack(preds_data), mesh, cancellation, request_id, gen.species):
-            try:
-                if static is not None:
-                    prediction.quality["static_vertices"] = int(static.sum())
-                if not gen.skeleton_only:
-                    import numpy as np
-                    from src.rig_package import skinning
-
-                    reporter.report(85, "computing skin weights")
-                    ends = np.cumsum([part.vertex_count for part in body.instances])
-                    prediction.skin, stats = skinning.bind(
-                        prediction.asset, surface, ends, cancellation.raise_if_cancelled)
-                    skinning.quality.attach(prediction.quality, stats)
-                    logger.info("[%s] candidate=%d skin=%s", request_id, prediction.index, stats)
-                output, = STAGES["export"]([prediction], gen, request_id, cancellation,
-                                           reporter.report, scene=scene, body=body, static=static)
-            except GenerationError as exc:
-                logger.warning("[%s] candidate=%d export failed: %s",
-                               request_id, prediction.index, exc)
-                continue
-            reporter.report(100, "complete")
-            return [(output, {"quality": prediction.quality})]
-        if gen.skeleton_only:
-            raise GenerationError("no exportable skeleton candidates")
-        raise GenerationError("no candidate produced an exportable skinned rig")
+        return [export_best(unpack(context), unpack(preds_data), gen, reporter)]
     raise ValueError(f"unknown CPU stage {stage!r}")
+
+
+def export_best(context, candidates, gen, reporter, *, auto_ground=None):
+    """Try same-batch fallbacks. A local crop alone is never exportable."""
+    request_id, cancellation = reporter.request_id, reporter.cancellation
+    scene, mesh, body, static = context
+    reporter.report(85, "scoring skeletons")
+    fallback = None
+    for prediction, surface in _predictions(candidates, mesh, cancellation, request_id, gen.species):
+        complete = prediction.quality.get("regional_legs") == 4
+        if fallback and not complete:
+            break
+        try:
+            if static is not None:
+                prediction.quality["static_vertices"] = int(static.sum())
+            if not gen.skeleton_only:
+                import numpy as np
+                from src.rig_package import skinning
+
+                if not fallback:
+                    reporter.report(85, "computing skin weights")
+                ends = np.cumsum([part.vertex_count for part in body.instances])
+                prediction.skin, stats = skinning.bind(
+                    prediction.asset, surface, ends, cancellation.raise_if_cancelled)
+                skinning.quality.attach(prediction.quality, stats)
+                logger.info("[%s] candidate=%d skin=%s", request_id, prediction.index, stats)
+                if fallback and stats["stretch_p99"] >= fallback[1]["quality"]["skin"]["stretch_p99"]:
+                    continue
+            output, = STAGES["export"]([prediction], gen, request_id, cancellation,
+                                       None if fallback else reporter.report,
+                                       scene=scene, body=body, static=static,
+                                       auto_ground=auto_ground)
+        except GenerationError as exc:
+            logger.warning("[%s] candidate=%d export failed: %s", request_id, prediction.index, exc)
+            continue
+        fallback = output, {"quality": prediction.quality}
+        # For severe stretch, compare the other complete rig already decoded
+        # in this batch. Never trade a missing leg for a lower stretch score.
+        if gen.skeleton_only or not complete or stats["stretch_p99"] <= 1.5:
+            break
+    if fallback:
+        reporter.report(100, "complete")
+        return fallback
+    if gen.skeleton_only:
+        raise GenerationError("no exportable skeleton candidates")
+    raise GenerationError("no candidate produced an exportable skinned rig")
 
 
 SERVICE = ServiceSpec("skintokens-cpu", load, run_job)
