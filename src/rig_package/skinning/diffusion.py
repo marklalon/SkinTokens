@@ -8,8 +8,8 @@ from scipy.sparse.linalg import splu
 
 from ..glb_io import SparseSkin
 from .assemblies import assembly_sources
-from .binding import recover_sources
-from .mesh import Components, adjacency, couple_walls
+from .binding import _heat, recover_sources
+from .mesh import Components, adjacency, couple_walls, match_layers
 
 try:
     from cvxopt import cholmod, matrix as dense_matrix, spmatrix
@@ -199,6 +199,11 @@ def diffuse(mesh, owners, heat, check, surface=None, parents=None, distance=None
     elif parents is not None:
         if joints is not None:
             fixed = assembly_sources(mesh, components, parents, joints, owners, heat, check)
+        # Restore local constraints before terminal-chain heuristics and
+        # the top-four solve can give the entire layer to a few extremities.
+        restore = match_layers(mesh, components, owners, heat, surface.scale, check)
+        if restore is not None:
+            heat[restore] = _heat(mesh, distance, surface.scale)[restore]
         recover_sources(mesh, components, owners, heat, distance, parents, surface.scale)
     n = len(labels)
     skin = SparseSkin(np.zeros((n, 4), np.int32), np.zeros((n, 4), np.float32))

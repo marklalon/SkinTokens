@@ -68,6 +68,20 @@ def test_wolf_repeated_branches_do_not_inflate_coverage_or_volume(trunk):
         assert other.parts[part] == pytest.approx(winner.parts[part])
 
 
+@pytest.mark.parametrize("case", ["duplicate", "siblings", "separate", "crossing"])
+def test_long_limb_repeated_from_distant_forks(trunk, case):
+    # Two chains with different lengths and tips run through the same limb.
+    points = [[-.8, 0, 0], [0, 0, 0], [.8, 0, 0], [0, .1, 0], [0, .4, 0],
+              [.01, .15, 0], [.01, .35, 0], [.01, .5, 0]]
+    if case == "separate":
+        points[5][0] = points[6][0] = .15
+    if case == "crossing":
+        points[5:7] = [[-.1, .25, 0], [.1, .25, 0]]
+    parents = [-1, 0, 1, 0, 3, 0 if case == "siblings" else 1, 5, 6]
+    _, (result,), _ = ranking(trunk, candidate(0, points, parents))
+    assert result.redundant == int(case == "duplicate")
+
+
 def test_trex_merges_shared_starts_and_repeated_chain_keeps_both_branches(trunk):
     # The three copies of the shared start are a leaf and two forks.
     # The positive branch has a duplicated chain and a coincident leaf.

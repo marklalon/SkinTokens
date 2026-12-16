@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 
 from ..skeleton.geometry import norm, unit
 
@@ -37,6 +38,79 @@ class Components:
             self.sheets[:] = False
         self.independent = np.zeros(count, bool)
         self.attachment = np.zeros(len(self.labels), bool)
+        self.body_layers = ()
+
+
+def _oriented_keys(faces):
+    """Cyclic rotations of a triangle agree, reversed winding does not."""
+    start = faces.argmin(1)
+    order = (start[:, None] + np.arange(3)) % 3
+    rotated = np.take_along_axis(faces, order, axis=1)
+    return rotated.view(f"V{3 * faces.itemsize}").ravel()
+
+
+def match_layers(mesh, components, owners, heat, scale, check):
+    """Find hidden vertices with a visible counterpart on a repeated surface."""
+    labels, size = components.labels, components.size
+    # Small sheets and mechanically attached parts have their own binding.
+    eligible = (size > 48) & ~components.independent
+    if eligible.sum() < 2:
+        return
+    visible = np.bincount(labels[heat > 0], minlength=len(size))
+    lit = eligible & (visible >= .5 * size)
+    hidden = eligible & ~lit
+    if not hidden.any() or not lit.any():
+        return
+
+    check()
+    donors = np.flatnonzero(lit[labels])
+    tree = cKDTree(mesh.vertices[donors])
+    mapping = np.full(len(labels), -1, mesh.faces.dtype)
+    rows = np.flatnonzero(hidden[labels])
+    for start in range(0, len(rows), 32768):
+        check()
+        block = rows[start:start + 32768]
+        gap, idx = tree.query(mesh.vertices[block], distance_upper_bound=.01 * scale)
+        near = np.isfinite(gap)
+        mapping[block[near]] = donors[idx[near]]
+
+    # Proximity alone could couple touching limbs. Require matching triangles
+    # over most of the layer, all on a single other component.
+    faces = np.flatnonzero(hidden[components.parts])
+    faces = faces[(mapping[mesh.faces[faces]] >= 0).all(1)]
+    if not len(faces):
+        return
+    check()
+    keys = _oriented_keys(mesh.faces[lit[components.parts]])
+    matched = np.isin(_oriented_keys(mapping[mesh.faces[faces]]), keys)
+    faces = faces[matched]
+    if not len(faces):
+        return
+    check()
+    src = components.parts[faces]
+    dst = labels[mapping[mesh.faces[faces, 0]]]
+    pair, inverse = np.unique(src.astype(np.int64) * len(size) + dst, return_inverse=True)
+    area = np.bincount(inverse, weights=mesh.area[faces])
+    layer, base = np.divmod(pair, len(size))
+    # Require direct evidence for the same bone. A matching patch behind
+    # another occluder or controlled by a different limb stays unheated.
+    supported = (mapping >= 0) & (heat[mapping] > 0) & (owners == owners[mapping])
+    fraction = supported[mesh.faces[faces]].mean(1)
+    support = np.bincount(inverse, weights=mesh.area[faces] * fraction)
+    accepted = (area >= .8 * components.area[layer]) & (support >= .5 * components.area[layer])
+    if not accepted.any():
+        return
+    # Only the family containing the largest surface can establish body
+    # symmetry. Use its well-lit reference, independent of component order.
+    body = components.area.argmax()
+    layer, base = layer[accepted], base[accepted]
+    reference = base[layer == body]
+    donor = reference[0] if len(reference) else body
+    copies = layer[base == donor]
+    if len(copies):
+        components.body_layers = np.r_[donor, copies]
+    rows = np.unique(mesh.faces[faces[accepted[inverse]]])
+    return rows[supported[rows] & (heat[rows] == 0)]
 
 
 def _seams(vertices, faces, normals, ends):

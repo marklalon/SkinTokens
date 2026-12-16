@@ -13,7 +13,7 @@ from src.rig_package.info.asset import Asset
 from src.rig_package.parser.glb import GlbParser
 from src.rig_package.skeleton.geometry import Surface
 from src.rig_package.skinning import binding, diffusion, quality
-from src.rig_package.skinning.mesh import Components, build_mesh
+from src.rig_package.skinning.mesh import Components, build_mesh, match_layers
 from src.server import stages
 from src.server.stages import Candidate, pack
 from src.server.worker import Cancellation, GenerationCancelled
@@ -256,6 +256,69 @@ def test_wall_links_skip_disconnected_parts_and_thick_geometry():
     labels = np.repeat([0, 1], n)
     coupled = diffusion.couple_walls(mesh, graph, labels, surface, check)
     assert (coupled != graph).nnz == 0
+
+
+@pytest.mark.parametrize("scale", [.1, 10.])
+def test_repeated_body_layers_recover_central_chain_and_limit_paired_legs(scale):
+    asset = strip(35, joints=13)
+    n = asset.N
+    # Only Y is a mirror plane. End vertices project beyond the inner
+    # layer so a few extremities see heat even on the outermost surface.
+    asset.vertices[:, 0] += .15 * (1 - asset.vertices[:, 0] ** 2)
+    asset.vertices[:, 1] *= 2
+    asset.vertices = np.vstack([asset.vertices * [1 + .003 * i, 1, 1] - [0, 0, .004 * i]
+                                for i in range(4)])
+    asset.faces = np.vstack([np.roll(asset.faces, i, axis=1) + n * i for i in range(4)])
+    asset.joints[:5] = [[x, 0, .08] for x in np.linspace(-.75, .75, 5)]
+    asset.joints[5:] = [[x * side, y, .08] for side in (-1, 1) for y in (-.12, .12)
+                        for x in (.75, .99)]
+    asset.parents[:] = [-1, 0, 1, 2, 3, 0, 5, 0, 7, 4, 9, 4, 11]
+    asset.transform(np.diag([scale, scale, scale, 1.]))
+    surface = Surface(asset)
+    surface.axis = None
+    mesh = build_mesh(asset, None, check)
+    owners, _, heat, _ = skinning.sources(asset, mesh, surface, check)
+    assert not surface.thin_shell and (heat[:n] > 0).mean() > .9
+    assert not heat[n:][np.isin(owners[n:], [1, 2, 3])].any()
+    skin, stats = skinning.bind(asset, surface, None, check)
+    dense = np.zeros((asset.N, asset.J))
+    np.add.at(dense, (np.arange(asset.N)[:, None], skin.ids), skin.weights)
+    assert stats["fallback_ratio"] == 0
+    assert (dense.reshape(4, n, -1)[:, :, 1:4].max(1) > .5).all()
+    for root in (5, 7, 9, 11):
+        influence = dense[:, root:root + 2].sum(1)
+        side = asset.vertices[:, 1] * asset.joints[root, 1]
+        assert not influence[side < 0].any()
+        assert influence[side > 0].max() > .8
+
+
+@pytest.mark.parametrize("case", ["copy", "opposite", "partial", "distant", "independent", "other_bone"])
+def test_layer_recovery_requires_matching_faces_and_local_heat(case):
+    asset = strip(40)
+    n = asset.N
+    outer = asset.vertices.copy()
+    outer[:, 2] -= .03 if case == "distant" else .005
+    if case == "partial":
+        outer[outer[:, 0] > 0, 2] -= .03
+    # Keep identical geometry while permuting the vertex and face order.
+    faces = asset.faces[::-1, ::-1] if case == "opposite" else asset.faces[::-1]
+    asset.faces = np.vstack([2 * n - 1 - faces, asset.faces])
+    asset.vertices = np.vstack([asset.vertices, outer[::-1]])
+    mesh = build_mesh(asset, None, check)
+    components = Components(mesh, diffusion.adjacency(mesh, check))
+    components.independent[1] = case == "independent"
+    owners = np.zeros(2 * n, int)
+    owners[n:] = int(case == "other_bone")
+    owners[-1] = 1
+    heat = np.r_[np.ones(n), np.zeros(n)]
+    heat[1] = 0
+    heat[n] = 1
+    rows = match_layers(mesh, components, owners, heat, 2., check)
+    if case == "copy":
+        # No replacement of visible, differently owned or doubly hidden rows.
+        np.testing.assert_array_equal(rows, np.arange(n + 1, 2 * n - 2))
+    else:
+        assert rows is None and not len(components.body_layers)
 
 
 @pytest.mark.parametrize("scale", [.1, 1., 10.])

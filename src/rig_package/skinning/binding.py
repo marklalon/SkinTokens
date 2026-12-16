@@ -26,10 +26,10 @@ def _merge(ids, weights):
     return np.take_along_axis(ids, order, axis=1), np.take_along_axis(weights, order, axis=1)
 
 
-def _mirrored_branches(joints, parents, surface):
+def _mirrored_branches(joints, parents, surface, plane=None):
     """Map a lateral subtree to its first joint off the symmetry plane."""
-    axis = surface.axis
-    offset = joints[:, axis] - surface.center[axis]
+    axis, center = plane if plane is not None else (surface.axis, surface.center[surface.axis])
+    offset = joints[:, axis] - center
     degree = np.bincount(parents[1:], minlength=len(parents))
     lo, hi = offset.copy(), offset.copy()
     for j in range(len(parents) - 1, 0, -1):
@@ -97,19 +97,51 @@ def _unsupported_branches(skin, branch, labels, width, heat, distance, check):
     return affected
 
 
-def limit_solid_spill(skin, points, asset, surface, labels, heat, distance, check):
+def _layer_plane(points, scale, check):
+    """Nearby shells can hide the reflected surface from the global ray test."""
+    center = (points.min(0) + points.max(0)) / 2
+    tree = cKDTree(points)
+    sample = points[::max(1, len(points) // 4096)]
+    planes = []
+    for axis in np.flatnonzero(np.ptp(points, axis=0) > .08 * scale):
+        check()
+        reflected = sample.copy()
+        reflected[:, axis] = 2 * center[axis] - sample[:, axis]
+        gap, _ = tree.query(reflected, distance_upper_bound=.001 * scale)
+        if np.isfinite(gap).mean() > .95:
+            planes.append((axis, center[axis]))
+    if len(planes) == 1:
+        return planes[0]
+
+
+def limit_solid_spill(skin, points, asset, surface, labels, heat, distance, check,
+                      layered=()):
     """Recover torso influence where multiple limbs filled a gap in heat coverage."""
-    if surface.thin_shell or surface.axis is None:
+    if surface.thin_shell:
+        return
+    if surface.axis is not None:
+        plane = surface.axis, surface.center[surface.axis]
+    elif len(layered):
+        plane = _layer_plane(points[labels == layered[0]], surface.scale, check)
+        if plane is None:
+            return
+    else:
         return
     joints, parents = asset.joints, asset.parents
-    branch = _mirrored_branches(joints, parents, surface)
+    branch = _mirrored_branches(joints, parents, surface, plane)
     if not branch.any():
         return
-    axis = surface.axis
-    center = surface.center[axis]
+    axis, center = plane
     offset = joints[:, axis] - center
     width = np.maximum(abs(offset), .04 * surface.scale)
-    affected = _unsupported_branches(skin, branch, labels, width, heat, distance, check)
+    affected = {}
+    if surface.axis is not None:
+        affected = _unsupported_branches(skin, branch, labels, width, heat, distance, check)
+    # On repeated body layers the central heat has already been recovered.
+    # Mixed leg weights can still cross the plane even with a trunk slot.
+    if len(layered):
+        for root in np.unique(branch[branch != 0]):
+            affected.setdefault(root, set()).update(layered)
     if not affected:
         return
 

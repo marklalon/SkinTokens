@@ -49,6 +49,28 @@ def _chain_fit(parents, lengths, directions, degrees, eps):
     return float(1 - np.mean(.45 * jump + .55 * turn))
 
 
+def _repeated_segments(joints, parents, lengths, directions, degrees, scale):
+    """Two distant forks can both decode the same long limb with different tips."""
+    repeated = np.zeros(len(parents), bool)
+    long = np.flatnonzero(lengths > .075 * scale)
+    if len(long) < 2:
+        return repeated
+    mid = (joints[long] + joints[parents[long]]) * .5
+    i, j = np.nonzero(np.tril(cdist(mid, mid) < .015 * scale, -1))
+    if not len(i):
+        return repeated
+    # Follow each unbranched run to its attachment. Parallel siblings,
+    # subdivisions of one chain and isolated crossing points are fine.
+    fork = np.zeros(len(parents), int)
+    for child, parent in enumerate(parents[1:], 1):
+        fork[child] = parent if degrees[parent] > 1 else fork[parent]
+    i, j = long[i], long[j]
+    apart = norm(joints[fork[i]] - joints[fork[j]]) > .1 * scale
+    aligned = norm(directions[i] - directions[j]) < .25
+    repeated[i[apart & aligned]] = True
+    return repeated
+
+
 def _wing_fit(points, tree, *, fluttering=False):
     """Reward separated, mirrored terminals supported by the lateral sheets."""
     near_sheet = tree.query(points)[0] < .045
@@ -196,7 +218,8 @@ def evaluate(surface, index, asset):
                & leaf[:, None] & leaf & ~np.eye(asset.J, dtype=bool))
     support = np.bincount(owners, minlength=asset.J)
     crowded = overlap.any(1) & (support < 3)
-    redundant = int((duplicate | crowded).sum())
+    repeated = _repeated_segments(joints, parents, lengths, directions, degrees, scale)
+    redundant = int((duplicate | crowded | repeated).sum())
     topology = 1 - min(1, (redundant * 3 + short.sum() * 1.5) / (asset.J - 1))
 
     # A repeated, well-centered edge must not inflate geometric scores or make

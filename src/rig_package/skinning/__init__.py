@@ -21,7 +21,8 @@ def bind(asset, surface, ends, check):
                                                 distance, asset.joints)
     check()
     missing = prune(skin, mesh.vertices, asset.joints, distance, reach, surface.scale)
-    limit_solid_spill(skin, mesh.vertices, asset, surface, components.labels, heat, distance, check)
+    limit_solid_spill(skin, mesh.vertices, asset, surface, components.labels, heat, distance, check,
+                      components.body_layers)
     if transfer(mesh, skin, missing, components, owners, distance, surface.scale, check, asset, heat):
         empty = prune(skin, mesh.vertices, asset.joints, distance, reach, surface.scale)
         skin.ids[empty, 0] = owners[empty]
