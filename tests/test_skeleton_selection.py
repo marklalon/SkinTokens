@@ -379,7 +379,9 @@ def test_distance_to_segment_interior_and_endpoints_with_zero_edge():
 def test_compiled_distance_matches_scipy_across_blocks(monkeypatch):
     from src.rig_package.skeleton import geometry
 
-    pytest.importorskip("numba")
+    numba = pytest.importorskip("numba")
+    if numba.config.DISABLE_JIT:
+        pytest.skip("Numba JIT is disabled")
     assert geometry.distance_kernel() is not None
     rng = np.random.default_rng(16)
     points = rng.normal(size=(4097, 6)).astype(np.float32)[:, ::2]
