@@ -280,6 +280,58 @@ def _empty_skin(n):
     return SparseSkin(np.zeros((n, 4), np.int32), np.zeros((n, 4), np.float32))
 
 
+def _smooth_cutoff(skin, graph, limits, points, check):
+    """Soften discontinuities where neighboring vertices chose different top fours.
+
+    Relax only saturated rows, on their existing support. A rejected limb
+    cannot diffuse back across the symmetry plane. Keep the untruncated
+    neighbors and rigid attachments as boundary conditions.
+    """
+    # Keep extremities anchored even when two joints share a limb tip.
+    trunk = limits.branch[skin.ids] == 0
+    paired = (~trunk * skin.weights).sum(1)
+    rows = np.flatnonzero(limits.eligible & trunk.any(1) & (paired > 0) & (paired < .8)
+                          & (skin.weights[:, 3] > 0) & (skin.weights[:, 0] < .85))
+    if not len(rows):
+        return
+    weights = skin.weights.copy()
+    weights /= np.maximum(weights.sum(1, keepdims=True), 1e-12)
+    ids = skin.ids[rows]
+    roots = limits.branch[ids]
+    constraints = []
+    for root in np.unique(roots[roots != 0]):
+        local = np.flatnonzero((roots == root).any(1))
+        mask = roots[local] == root
+        cap = limits.caps(root, points, rows[local], check)
+        # Preserve any strong-tip exemption granted by the original projection.
+        cap = np.maximum(cap, (skin.weights[rows[local]] * mask).sum(1))
+        fork = ids[local] == limits.parents[root]
+        # If truncation dropped the fork, use the strongest retained trunk
+        # influence. Rows with no trunk slot stay fixed.
+        target = np.where(fork.any(1), fork.argmax(1), trunk[rows[local]].argmax(1))
+        constraints.append((local, mask, cap, target))
+    index = np.arange(len(rows)).repeat(4)
+    neighbors = graph[rows]
+    degree = neighbors.sum(1).A1[:, None]
+    indptr = np.arange(0, weights.size + 1, 4, dtype=np.int32)
+    shape = len(weights), int(skin.ids.max()) + 1
+    for _ in range(5):
+        check()
+        # Gather four columns per row without allocating a dense N x J field.
+        field = csr_matrix((weights.ravel(), skin.ids.ravel(), indptr), shape=shape)
+        update = np.asarray((neighbors @ field)[index, ids.ravel()]).reshape(-1, 4)
+        update += .5 * degree * weights[rows]
+        update /= np.maximum(update.sum(1, keepdims=True), 1e-12)
+        for local, mask, cap, target in constraints:
+            branch = update[local] * mask
+            mass = branch.sum(1)
+            excess = (mass - cap).clip(min=0)
+            update[local] -= branch * (excess / np.maximum(mass, 1e-12))[:, None]
+            update[local, target] += excess
+        weights[rows] = update
+    skin.weights[rows] = weights[rows]
+
+
 def diffuse(mesh, owners, heat, check, surface=None, parents=None, distance=None, joints=None):
     # Only the mesh determines the graph. Candidates may share a mesh.
     graph = getattr(mesh, "_adjacency", None)
@@ -295,6 +347,7 @@ def diffuse(mesh, owners, heat, check, surface=None, parents=None, distance=None
     elif parents is not None:
         if joints is not None:
             fixed = assembly_sources(mesh, components, parents, joints, owners, heat, check)
+            graph = couple_walls(mesh, graph, labels, surface, check, components=components, heat=heat)
         gaps = np.bincount(labels[heat == 0], minlength=count) > 0
         recover_sources(mesh, components, owners, heat, distance, parents, surface.scale, check)
         if joints is not None:
@@ -333,4 +386,6 @@ def diffuse(mesh, owners, heat, check, surface=None, parents=None, distance=None
                       rows, skin, budget, check, limits):
             failed += 1
         start = end
+    if limits is not None:
+        _smooth_cutoff(skin, graph, limits, mesh.vertices, check)
     return skin, components, proxies, failed

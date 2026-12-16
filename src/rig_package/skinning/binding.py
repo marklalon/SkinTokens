@@ -81,7 +81,7 @@ def _return_to_forks(skin, rows, roots, parents, fade):
     skin.weights[rows] = top / top.sum(1)[:, None]
 
 
-def _layer_plane(points, scale, check):
+def _layer_plane(points, scale, check, tolerance=.001):
     """Nearby shells can hide the reflected surface from the global ray test."""
     center = (points.min(0) + points.max(0)) / 2
     tree = cKDTree(points)
@@ -91,7 +91,7 @@ def _layer_plane(points, scale, check):
         check()
         reflected = sample.copy()
         reflected[:, axis] = 2 * center[axis] - sample[:, axis]
-        gap, _ = tree.query(reflected, distance_upper_bound=.001 * scale)
+        gap, _ = tree.query(reflected, distance_upper_bound=tolerance * scale)
         if np.isfinite(gap).mean() > .95:
             planes.append((axis, center[axis]))
     if len(planes) == 1:
@@ -109,12 +109,9 @@ class BranchLimits:
     center: float
     scale: float
 
-    def excess(self, root, points, rows, mass, check):
-        """How much of this subtree's total weight should return to its fork?"""
-        moved = np.zeros_like(mass)
-        active = np.flatnonzero(self.eligible[rows] & (mass > 0) & (mass < 1))
-        if not len(active):
-            return moved
+    def caps(self, root, points, active, check):
+        """Geometric weight limits for one subtree at the selected vertices."""
+        caps = np.empty(len(active))
         ids = np.flatnonzero(self.branch == root)
         links = np.searchsorted(ids, self.parents[ids])
         links[0] = -1  # The incoming connector rotates with the fork.
@@ -128,9 +125,18 @@ class BranchLimits:
             gap, _ = nearest_bones(p, heads, links, check)
             lateral = (p[:, self.axis] - self.center) * np.sign(offset)
             side = lateral / np.maximum(width, .65 * norm(p - self.joints[root]))
-            cap = np.minimum(side, 1.5 - gap / width).clip(0, 1)
+            caps[start:start + len(idx)] = np.minimum(side, 1.5 - gap / width).clip(0, 1)
+        return caps
+
+    def excess(self, root, points, rows, mass, check):
+        """How much of this subtree's total weight should return to its fork?"""
+        moved = np.zeros_like(mass)
+        active = np.flatnonzero(self.eligible[rows] & (mass > 0) & (mass < 1))
+        if len(active):
+            caps = self.caps(root, points, active, check)
             # Keep firmly bound extremities even when they touch the midline.
-            moved[idx] = (mass[idx] - cap).clip(min=0) * (1 - _smoothstep((mass[idx] - .85) / .15))
+            w = mass[active]
+            moved[active] = (w - caps).clip(min=0) * (1 - _smoothstep((w - .85) / .15))
         return moved
 
 
@@ -145,6 +151,12 @@ def branch_limits(mesh, components, joints, parents, surface, owners, heat, gaps
     elif len(layers):
         plane = _layer_plane(mesh.vertices[labels == layers[0]], surface.scale, check)
         gaps = np.zeros_like(gaps)
+    elif components.hollow.any():
+        # Folded walls need not share a triangulation across the midline.
+        # Still require a unique reflection plane and paired skeleton forks.
+        body = np.argmax(components.area * components.hollow)
+        plane = _layer_plane(mesh.vertices[labels == body], surface.scale, check, tolerance=.015)
+        gaps = gaps & (np.arange(len(gaps)) == body)
     else:
         return
     gaps[layers] = True

@@ -258,6 +258,98 @@ def test_wall_links_skip_disconnected_parts_and_thick_geometry():
     assert (coupled != graph).nnz == 0
 
 
+@pytest.mark.parametrize("connected,gap", [(True, .035), (False, .035), (True, .12)])
+def test_local_wall_recovery_requires_widespread_same_component_occlusion(connected, gap):
+    asset = double_wall(gap=gap, connected=connected)
+    surface = Surface(asset)
+    assert not surface.thin_shell
+    mesh = build_mesh(asset, None, check)
+    graph = diffusion.adjacency(mesh, check)
+    parts = Components(mesh, graph)
+    n = asset.N // 2
+    heat = np.ones(2 * n)
+    heat[-5:] = 0
+    assert diffusion.couple_walls(mesh, graph, parts.labels, surface, check,
+                                  components=parts, heat=heat) is graph
+    heat[n:] = 0
+    coupled = diffusion.couple_walls(mesh, graph, parts.labels, surface, check,
+                                     components=parts, heat=heat)
+    if connected and gap == .035:
+        assert parts.hollow.all()
+        assert coupled[:n, n:].nnz > n // 2
+        skin, _ = skinning.bind(asset, surface, None, check)
+        assert skin.ids[-1, 0] == skin.ids[n - 1, 0] == 2
+        assert skin.weights[-1, 0] == pytest.approx(skin.weights[n - 1, 0], abs=.05)
+    else:
+        assert not parts.hollow.any()
+        assert coupled is graph
+
+
+def test_split_fans_weld_only_along_an_existing_surface_path():
+    # Three copies of the origin. The first two fans are connected away
+    # from the pinched corner. The third is a separate touching triangle.
+    asset = SimpleNamespace(vertices=np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0],
+                                               [0, 2, 0], [-1, 1, 0], [0, 0, 0],
+                                               [0, 0, 0], [0, 0, 1], [-1, 0, 1]]),
+                            faces=np.array([[0, 1, 2], [2, 3, 4], [3, 4, 5], [6, 7, 8]]))
+    nodes = build_mesh(asset, None, check).original_to_node
+    assert nodes[0] == nodes[5] != nodes[6]
+
+
+def test_cutoff_relaxation_preserves_projected_subtree_cap():
+    parents = np.array([-1, 0, 0, 0, 2, 3])
+    joints = np.array([[0, 0, 0], [0, 0, .3], [.2, 0, 0], [-.2, 0, 0],
+                       [.2, 0, .2], [-.2, 0, .2]])
+    limits = binding.BranchLimits(joints, parents, np.array([0, 0, 2, 3, 2, 3]),
+                                  np.ones(3, bool), 0, 0., 1.)
+    points = np.array([[.02, 0, .1], [.2, 0, .1], [.2, 0, .11]])
+    values = np.array([[.5, .2, .2, 0, .1, 0], [.01, .01, .6, 0, .38, 0],
+                       [.01, .01, .6, 0, .38, 0]])
+    skin = diffusion._empty_skin(3)
+    rows = np.arange(3)
+    remaining = diffusion._solve_branches(lambda g: values[:, g], np.arange(6), points,
+                                         rows, skin, limits, check)
+    diffusion._retain(skin, rows, remaining, values[:, remaining], check)
+    graph = diffusion.csr_matrix(np.ones((3, 3)) - np.eye(3))
+    ids = skin.ids.copy()
+    assert skin.weights[0, 2:].sum() == pytest.approx(.1)
+    diffusion._smooth_cutoff(skin, graph, limits, points, check)
+    np.testing.assert_array_equal(skin.ids, ids)
+    np.testing.assert_allclose(skin.weights.sum(1), 1., atol=1e-6)
+    assert skin.weights[0, 2:].sum() == pytest.approx(.1)
+    assert skin.weights[0, 0] > .85  # Excess returns to the fork, not joint 1.
+
+
+def test_cutoff_relaxation_returns_each_branch_to_its_own_fork_or_retained_trunk():
+    graph = diffusion.csr_matrix([[0., 1.], [1., 0.]])
+    limits = SimpleNamespace(eligible=np.ones(2, bool), branch=np.array([0, 0, 2, 3, 0]),
+                             parents=np.array([-1, 0, 0, 1, 0]),
+                             caps=lambda root, points, rows, check: .1 if root == 2 else .2)
+    for trunk in (1, 4):
+        skin = diffusion.SparseSkin(np.array([[trunk, 0, 3, 2], [2, 3, 0, trunk]]),
+                                    np.array([[.4, .3, .2, .1], [.6, .4, 0., 0.]]))
+        diffusion._smooth_cutoff(skin, graph, limits, None, check)
+        np.testing.assert_allclose(skin.weights[0, 2:], [.2, .1])
+        # Joint 0 receives branch 2. When joint 1 is absent, branch 3
+        # returns to the strongest remaining trunk influence (joint 4).
+        assert skin.weights[0, 1] > .49
+        np.testing.assert_allclose(skin.weights.sum(1), 1.)
+
+
+def test_cutoff_relaxation_keeps_rejected_branches_out_and_preserves_strong_tips():
+    graph = diffusion.csr_matrix([[0., 1., 0.], [1., 0., 1.], [0., 1., 0.]])
+    skin = diffusion.SparseSkin(np.array([[0, 1, 2, 3], [0, 1, 2, 4], [4, 1, 2, 0]]),
+                                np.array([[.6, .2, .1, .1], [.6, .2, .1, .1], [.94, .02, .02, .02]]))
+    limits = SimpleNamespace(eligible=np.ones(3, bool), branch=np.arange(5),
+                             parents=np.zeros(5, int), caps=lambda root, points, rows, check: 1.)
+    ids = skin.ids.copy()
+    diffusion._smooth_cutoff(skin, graph, limits, None, check)
+    np.testing.assert_array_equal(skin.ids, ids)
+    np.testing.assert_allclose(skin.weights.sum(1), 1.)
+    np.testing.assert_allclose(skin.weights[2], [.94, .02, .02, .02])
+    assert skin.weights[0, 3] < .01
+
+
 @pytest.mark.parametrize("scale", [.1, 10.])
 def test_repeated_body_layers_recover_central_chain_and_limit_paired_legs(scale):
     asset = strip(35, joints=13)

@@ -41,6 +41,7 @@ class Components:
         self.independent = np.zeros(count, bool)
         self.attachment = np.zeros(len(self.labels), bool)
         self.body_layers = np.empty(0, np.int32)
+        self.hollow = np.zeros(count, bool)
 
     def source_range(self, owners, active):
         """Compare min and max to distinguish empty, rigid and mixed components."""
@@ -332,6 +333,23 @@ def _stitch_cuts(vertices, faces, normals, original_faces, check):
     return welded
 
 
+def _close_split_vertices(points, faces, check):
+    """Pin coincident corners only if a surface path already joins them."""
+    pos, counts = _group(points + 0.)
+    if len(counts) == len(points):
+        return
+    check()
+    # At a pinched fold two fans can meet without sharing even one edge.
+    # Independent layers and separate pieces touching at a point stay apart.
+    n = len(points)
+    graph = csr_matrix((np.ones(faces.size, bool), (faces.ravel(), faces[:, [1, 2, 0]].ravel())),
+                       shape=(n, n))
+    labels = connected_components(graph, directed=False)[1]
+    group, sizes = _group(np.column_stack((pos, labels)))
+    if len(sizes) < n:
+        return group
+
+
 def build_mesh(asset, ends, check):
     vertices = np.asarray(asset.vertices, np.float32)
     faces = np.asarray(asset.faces, np.int32)
@@ -354,6 +372,11 @@ def build_mesh(asset, ends, check):
     if stitched is not None:
         nodes = stitched[nodes]
         representatives = np.empty(stitched.max() + 1, np.int32)
+        representatives[nodes] = np.arange(len(vertices))
+    merged = _close_split_vertices(vertices[representatives], nodes[faces], check)
+    if merged is not None:
+        nodes = merged[nodes]
+        representatives = np.empty(merged.max() + 1, np.int32)
         representatives[nodes] = np.arange(len(vertices))
     return Mesh(vertices[representatives], nodes[faces], twice_area * .5, nodes, representatives)
 
@@ -383,15 +406,32 @@ def _cotangents(vertices, faces, area, check):
     return values
 
 
-def couple_walls(mesh, graph, labels, surface, check):
+def couple_walls(mesh, graph, labels, surface, check, *, components=None, heat=None):
     """Add local diffusion edges through a thin wall, never across parts."""
     points = mesh.vertices
+    # A reconstruction can be one continuous, perforated skin with a
+    # variable wall thickness. Require widespread occlusion on that part
+    # before considering a wider search than the global thin-shell test.
+    adaptive = components is not None
+    if adaptive:
+        if surface.scene is None:
+            return graph
+        blocked = np.bincount(labels[heat == 0], minlength=len(components.size))
+        candidates = ((components.size >= 128) & ~components.independent
+                      & (blocked > .35 * components.size) & (blocked < components.size))
+        if not candidates.any():
+            return graph
     normals = np.zeros_like(points)
+    incident = points.copy() if adaptive else None
     for start in range(0, len(mesh.faces), 65536):
         check()
         faces = mesh.faces[start:start + 65536]
         a, b, c = points[faces].transpose(1, 0, 2)
         area_normal = np.cross(b - a, c - a)
+        if adaptive:
+            centers = (a + b + c) / 3
+            for corner in range(3):
+                incident[faces[:, corner]] = centers
         for corner in range(3):
             if not kernels.scatter_add(normals, faces[:, corner], area_normal):
                 np.add.at(normals, faces[:, corner], area_normal)
@@ -400,21 +440,42 @@ def couple_walls(mesh, graph, labels, surface, check):
     # bridge the air gap between touching limbs. Retain the original BVH
     # face indices even when build_mesh discarded degenerate faces.
     eps = surface.scale * 1e-5
+    limit = .035 * surface.scale if adaptive else surface.wall_limit
     target = np.full(len(points), -1, np.int32)
     for start in range(0, len(points), 32768):
         check()
         block = slice(start, start + 32768)
         direction = -unit(normals[block])
-        dist, facing, hit = surface.cast_faces(points[block] + eps * direction, direction)
-        rows = np.flatnonzero((hit >= 0) & surface.wall_hits(dist, facing))
+        origin = points[block] + eps * direction
+        if adaptive:
+            # Rays starting exactly on a rim can miss the corresponding
+            # edge due to rounding. Bias toward an incident face.
+            origin += eps * unit(incident[block] - points[block])
+        dist, facing, hit = surface.cast_faces(origin, direction)
+        if adaptive:
+            paired = candidates[labels[block]] & (dist < limit) & (facing > .5)
+        else:
+            paired = surface.wall_hits(dist, facing)
+        rows = np.flatnonzero((hit >= 0) & paired)
         source = start + rows
         tri = mesh.original_to_node[surface.faces[hit[rows]]]
         gap = norm(points[tri] - points[source, None])
         nearest = tri[np.arange(len(rows)), gap.argmin(1)]
         local = ((labels[source] == labels[nearest]) & (source != nearest)
-                 & (gap.min(1) < 2 * surface.wall_limit))
+                 & (gap.min(1) < 2 * limit))
         target[source[local]] = nearest[local]
 
     rows = np.flatnonzero(target >= 0)
+    if adaptive:
+        # Isolated folds, limb contacts and a handful of densely tessellated
+        # creases cannot establish a hollow body. Vote by surface area.
+        area = np.bincount(mesh.faces.ravel(), weights=mesh.area.repeat(3) / 3,
+                           minlength=len(points))
+        hidden = rows[heat[rows] == 0]
+        support = np.bincount(labels[hidden], weights=area[hidden], minlength=len(candidates))
+        components.hollow = candidates & (support > .25 * components.area)
+        rows = rows[components.hollow[labels[rows]]]
+        if not len(rows):
+            return graph
     links = csr_matrix((np.ones(len(rows), np.float32), (rows, target[rows])), shape=graph.shape)
     return graph + links + links.T
