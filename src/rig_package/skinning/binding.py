@@ -10,6 +10,8 @@ from ..skin_interp import select_top_k
 from ..skeleton.completion import panel_branches, wing_groups
 from ..skeleton.geometry import nearest_bones, norm, unit
 from ..skeleton.regions import branches
+from ..utils import cpu_workers, parallel_rows
+from . import kernels
 from .mesh import match_layers
 
 
@@ -20,6 +22,10 @@ def _smoothstep(t):
 
 def _merge(ids, weights):
     """Sum duplicate influences and retain the heaviest four."""
+    if ids.shape[1] >= 4:
+        merged = kernels.merge(ids, weights)
+        if merged is not None:
+            return merged
     for i in range(1, ids.shape[1]):
         same = ids[:, :i] == ids[:, i:i + 1]
         rows = np.flatnonzero(same.any(1))
@@ -344,8 +350,16 @@ def _bind_card_tips(skin, points, joints, parents, labels, owners, tips, check):
 
 
 def _vertex_area(mesh):
-    return np.bincount(mesh.faces.ravel(), weights=mesh.area.repeat(3) / 3,
-                       minlength=len(mesh.vertices))
+    # Several passes need it, and a solve never edits its mesh.
+    cached = getattr(mesh, "_vertex_area", None)
+    if cached is None or len(cached) != len(mesh.vertices):
+        cached = np.bincount(mesh.faces.ravel(), weights=mesh.area.repeat(3) / 3,
+                             minlength=len(mesh.vertices))
+        try:
+            mesh._vertex_area = cached
+        except AttributeError:
+            pass
+    return cached.copy()
 
 
 def _heat(mesh, distance, scale):
@@ -630,24 +644,40 @@ def recover_sources(mesh, components, owners, heat, distance, parents, scale, ch
 
 def prune(skin, points, joints, distance, reach, scale):
     """A lower bound to distance from any segment owned by this joint."""
-    for slot in range(4):
-        ids = skin.ids[:, slot]
-        far = norm(points - joints[ids]) - reach[ids] > 3 * distance + .06 * scale
-        skin.weights[far, slot] = 0
-    total = skin.weights.sum(1)
-    skin.weights /= np.maximum(total, 1e-12)[:, None]
-    return total < 1e-8
+    empty = np.empty(len(skin), bool)
+
+    def rows(part):
+        limit = 3 * distance[part] + .06 * scale
+        weights = skin.weights[part]
+        for slot in range(4):
+            ids = skin.ids[part, slot]
+            far = norm(points[part] - joints[ids]) - reach[ids] > limit
+            weights[far, slot] = 0
+        total = weights.sum(1)
+        weights /= np.maximum(total, 1e-12)[:, None]
+        empty[part] = total < 1e-8
+
+    parallel_rows(rows, len(skin), min_chunk=32768)
+    return empty
 
 
-def _interpolate(points, mesh, faces, tree, skin):
-    """Project onto nearby solved triangles and merge shared joint IDs."""
+def _interpolate(points, mesh, faces, tree, skin, bound=np.inf):
+    """Project onto nearby solved triangles and merge shared joint IDs.
+
+    Candidates whose centroid lies beyond *bound* are skipped; a row with
+    none left returns an infinite gap.
+    """
     from trimesh.triangles import closest_point, points_to_barycentric
 
     k = min(len(faces), 6)
-    _, near = tree.query(points, k=k)
-    triangles = faces[near.reshape(-1)]
+    centroid, near = tree.query(points, k=k, distance_upper_bound=bound)
+    absent = ~np.isfinite(centroid).reshape(-1)
+    near = near.reshape(-1)
+    near[absent] = 0
+    triangles = faces[near]
     closest = closest_point(mesh.vertices[triangles], points.repeat(k, axis=0))
     dist = norm(closest.reshape(-1, k, 3) - points[:, None])
+    dist.reshape(-1)[absent] = np.inf
     best = dist.argmin(1) + np.arange(len(points)) * k
     tri = triangles[best]
     bary = points_to_barycentric(mesh.vertices[tri].astype(float), closest[best])
@@ -692,11 +722,11 @@ def _nearby_parts(points, parts, count, scale, check):
         return parts
     tree = cKDTree(points)
     target = parts.copy()
-    for start in range(0, len(points), 16384):
+    for start in range(0, len(points), 65536):
         check()
-        block = slice(start, start + 16384)
+        block = slice(start, start + 65536)
         # Bound both the search and the number of edges on dense layers.
-        gap, idx = tree.query(points[block], k=min(4, len(points)))
+        gap, idx = tree.query(points[block], k=min(4, len(points)), workers=cpu_workers())
         other = parts[idx]
         contact = (other != parts[block, None]) & (gap < .015 * scale)
         rows = np.flatnonzero(contact.any(1))
@@ -821,20 +851,43 @@ def transfer(mesh, skin, missing, components, owners, distance, scale, check, as
     faces = mesh.faces[solved & (area[parts] >= .005 * area.max())]
     if not len(faces):
         return bool(missing.any())
-    tree = cKDTree(mesh.vertices[faces].mean(1))
-    gaps = np.full(len(skin), np.inf)
+    corners = mesh.vertices[faces]
+    centers = corners.mean(1)
+    # Projections farther than the local limit are discarded below. Such a
+    # triangle's centroid is within the limit plus its own radius, so the
+    # bound skips only candidates that cannot be used. Far detached parts
+    # make unbounded searches on a compact tree very slow.
+    radius = float(norm(corners - centers[:, None]).max())
+    limit = .08 * scale
+    tree = cKDTree(centers, compact_nodes=False, balanced_tree=False)
+    del corners, centers
+    bound = (limit + radius) * 1.001
     projected = skin.take(rows)
+    found = np.empty(len(rows))
     body = components.area.argmax()
-    for start in range(0, len(rows), 4096):
-        check()
-        block = rows[start:start + 4096]
-        ids, weights, gap, donor = _interpolate(mesh.vertices[block], mesh, faces, tree, skin)
+
+    # Each row expands to six candidate triangles. Limit both the scratch
+    # space per thread and the total number of chunks between checks.
+    chunk = 4096
+    batch = chunk * min(cpu_workers(), 8)
+
+    def project(chunks):
+        part = slice(start + chunks.start * chunk, min(start + chunks.stop * chunk, stop))
+        block = rows[part]
+        ids, weights, gap, donor = _interpolate(mesh.vertices[block], mesh, faces, tree, skin, bound)
         total = weights.sum(1)
-        local = (gap <= .08 * scale) & (total > 1e-8)
+        local = (gap <= limit) & (total > 1e-8)
         local &= ~attached[block] | (labels[donor] == body)
-        gaps[block[local]] = gap[local]
-        projected.ids[start:start + len(block)] = ids
-        projected.weights[start:start + len(block)] = weights / np.maximum(total[:, None], 1e-8)
+        found[part] = np.where(local, gap, np.inf)
+        projected.ids[part] = ids
+        projected.weights[part] = weights / np.maximum(total[:, None], 1e-8)
+
+    for start in range(0, len(rows), batch):
+        check()
+        stop = min(start + batch, len(rows))
+        parallel_rows(project, (stop - start + chunk - 1) // chunk, min_chunk=1)
+    gaps = np.full(len(skin), np.inf)
+    gaps[rows] = found
 
     contact = .0075 * scale
     if detached.any():

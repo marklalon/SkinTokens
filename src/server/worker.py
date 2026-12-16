@@ -264,7 +264,8 @@ def main(spec_reference: str, jobs, events, options: dict, gpu=None) -> None:
     # it (set before torch/numpy are imported by the spec).
     threads = options.get("cpu_threads")
     if threads:
-        for variable in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        for variable in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                         "NUMBA_NUM_THREADS"):
             os.environ.setdefault(variable, str(threads))
     configure_logging()
     log = logging.getLogger("skintokens.worker")

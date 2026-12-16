@@ -422,6 +422,7 @@ def load(options: Optional[dict] = None) -> dict:
     import torch
     from src.data.transform import Transform
     from src.rig_package.skeleton.geometry import distance_kernel
+    from src.rig_package.skinning.kernels import kernels
 
     options = options or {}
     threads = options.get("cpu_threads")
@@ -430,6 +431,7 @@ def load(options: Optional[dict] = None) -> dict:
     state.candidate_count = options.get("candidate_count", config.candidate_count(config.BATCH_SLOTS))
     state.transform = Transform.parse(**options["predict_transform"])
     distance_kernel()
+    kernels()
     return {"stages": sorted(STAGES), "output_formats": [*config.OUTPUT_FORMATS, "skeleton"]}
 
 
@@ -488,9 +490,17 @@ def run_job(params: dict, payload: Any, cancellation: Cancellation, progress=Non
 
 def export_best(context, candidates, gen, reporter, *, auto_ground=None):
     """Try same-batch fallbacks. A local crop alone is never exportable."""
+    reporter.report(85, "scoring skeletons")
+    if gen.skeleton_only:
+        return _export_candidates(context, candidates, gen, reporter, auto_ground, None)
+    from src.rig_package import skinning
+    with skinning.shared_topology():
+        return _export_candidates(context, candidates, gen, reporter, auto_ground, skinning)
+
+
+def _export_candidates(context, candidates, gen, reporter, auto_ground, skinning):
     request_id, cancellation = reporter.request_id, reporter.cancellation
     scene, mesh, body, static = context
-    reporter.report(85, "scoring skeletons")
     fallback = None
     for prediction, surface in _predictions(candidates, mesh, cancellation, request_id, gen.species):
         complete = (prediction.binding_parts is not None
@@ -502,7 +512,6 @@ def export_best(context, candidates, gen, reporter, *, auto_ground=None):
                 prediction.quality["static_vertices"] = int(static.sum())
             if not gen.skeleton_only:
                 import numpy as np
-                from src.rig_package import skinning
 
                 if not fallback:
                     reporter.report(85, "computing skin weights")

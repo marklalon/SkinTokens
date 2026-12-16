@@ -7,6 +7,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import splu
 
 from ..glb_io import SparseSkin
+from . import kernels
 from .assemblies import assembly_sources
 from .binding import branch_limits, recover_sources
 from .mesh import Components, adjacency, couple_walls
@@ -20,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 # Small components rarely amortize the conversion to CVXOPT.
 _CHOLMOD_MIN_ROWS = 1024
+# Up to this many RHS groups, a supernodal factorization pays for itself.
+_SUPERNODAL_MAX_SOLVES = 2
 
 
 # Estimate two factors with fill-in, indices and work space. This controls
@@ -39,6 +42,8 @@ def _proxy(points, graph, budget, check):
     cells = max(1, int(np.sqrt(budget / 7)))
     # The diffusion graph is symmetric. Connectivity needs each edge only
     # once, even when several voxel sizes must be tried.
+    graph = graph.tocsr()
+    rows = np.repeat(np.arange(graph.shape[0], dtype=np.int32), np.diff(graph.indptr))
     edges = graph.tocoo(copy=False)
     upper = edges.row < edges.col
     left, right = edges.row[upper], edges.col[upper]
@@ -56,7 +61,10 @@ def _proxy(points, graph, budget, check):
         if count <= budget:
             assign = csr_matrix((np.ones(len(points)), labels, np.arange(len(points) + 1, dtype=np.int32)),
                                 shape=(len(points), count))
-            coarse = (assign.T @ graph @ assign).tocsr()
+            # assign.T @ graph @ assign, summing each fine edge into its cell
+            # pair directly. Clipped float32 conductances add exactly in float64.
+            coarse = csr_matrix((graph.data.astype(float), (labels[rows], labels[graph.indices])),
+                                shape=(count, count))
             coarse.setdiag(0)
             coarse.eliminate_zeros()
             entries += coarse.nnz
@@ -71,6 +79,19 @@ def _proxy(points, graph, budget, check):
 def _retain(skin, rows, group, values, check=None):
     """Merge a group of shared or per-row joint IDs with previous winners."""
     ids = np.broadcast_to(group, values.shape)
+    whole = len(rows) - len(rows) % 65536
+    if kernels.kernels() is not None:
+        # One compiled pass per block size class, with the same prefilter.
+        if check is not None:
+            check()
+        shared = np.ndim(group) < 2
+        if whole:
+            kernels.retain(skin, rows[:whole], group if shared else ids[:whole],
+                           values[:whole], True)
+        if whole < len(rows):
+            kernels.retain(skin, rows[whole:], group if shared else ids[whole:],
+                           values[whole:], len(rows) - whole >= 1024)
+        return
     for i in range(0, len(rows), 65536):
         if check is not None:
             check()
@@ -79,6 +100,8 @@ def _retain(skin, rows, group, values, check=None):
 
 
 def _retain_block(skin, rows, group, values):
+    if kernels.retain(skin, rows, group, values, len(rows) >= 1024):
+        return
     # Earlier groups win ties. On large meshes most distant joints cannot
     # displace even the fourth weight, so avoid sorting those rows.
     if len(rows) >= 1024:
@@ -99,15 +122,16 @@ def _retain_block(skin, rows, group, values):
     skin.ids[rows] = np.take_along_axis(ids, order, axis=1)
 
 
-def _cholmod_solver(matrix):
+def _cholmod_solver(matrix, solves):
     """Factor once for all RHS groups. CHOLMOD reads only one triangle."""
     coo = matrix.tocoo(copy=False)
     system = spmatrix(coo.data, coo.row, coo.col, size=coo.shape)
-    # Simplicial LDL^T avoids supernodal overhead for our narrow RHS groups.
+    # A supernodal factorization takes about half the time, but each narrow
+    # RHS group then solves more slowly. Most blocks need one or two groups.
     # CPU workers process one request at a time. Restore CVXOPT's global option.
     previous = cholmod.options.get("supernodal")
     try:
-        cholmod.options["supernodal"] = 0
+        cholmod.options["supernodal"] = 2 if solves <= _SUPERNODAL_MAX_SOLVES else 0
         factor = cholmod.symbolic(system)
         cholmod.numeric(system, factor)
     finally:
@@ -147,8 +171,11 @@ def _solve(points, graph, heat, owners, rows, skin, budget, check, limits=None):
     # asymmetric rounding during coarsening before using one triangle.
     if (cholmod is not None and matrix.shape[0] >= _CHOLMOD_MIN_ROWS
             and (matrix != matrix.T).nnz == 0):
+        # Branch limits add a solve per fork and per projected subtree.
+        branched = limits is not None and limits.eligible[rows].any()
+        solves = np.inf if branched else -(-len(joints) // 8)
         try:
-            solve = _cholmod_solver(matrix)
+            solve = _cholmod_solver(matrix, solves)
         except (ArithmeticError, RuntimeError, ValueError, TypeError):
             logger.warning("CHOLMOD factorization failed, retrying with SuperLU", exc_info=True)
         else:
@@ -188,6 +215,14 @@ def _solve_groups(solve, rhs, joints, graph, labels, heat, owners, rows, skin, c
             heated = np.flatnonzero(np.isin(owners, group) & (heat > 0))
             columns = np.searchsorted(group, owners[heated])
             source = heat[heated].astype(np.float32)
+            check()
+            column = np.full(len(weights), -1, np.int64)
+            column[heated] = columns
+            dense = np.zeros(len(weights), np.float32)
+            dense[heated] = source
+            relaxed = kernels.relax(graph, weights, column, dense, inverse, 5)
+            if relaxed is not None:
+                return relaxed
             for _ in range(5):
                 check()
                 update = graph @ weights
@@ -246,7 +281,11 @@ def _empty_skin(n):
 
 
 def diffuse(mesh, owners, heat, check, surface=None, parents=None, distance=None, joints=None):
-    graph = adjacency(mesh, check)
+    # Only the mesh determines the graph. Candidates may share a mesh.
+    graph = getattr(mesh, "_adjacency", None)
+    if graph is None:
+        graph = adjacency(mesh, check)
+        mesh._adjacency = graph
     components = Components(mesh, graph)
     labels = components.labels
     count = len(components.size)

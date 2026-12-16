@@ -534,6 +534,34 @@ def test_no_source_component_interpolates_body_and_far_vertex_binds_locally(monk
     assert skin.ids[-1, 0] == 2 and skin.weights[-1, 0] == 1
 
 
+def test_transfer_bounds_parallel_projection_and_preserves_tail(monkeypatch):
+    monkeypatch.setenv("SKINTOKENS_CPU_WORKERS", "2")
+    n = 4 * 4096 + 1
+    vertices = np.zeros((3 + n, 3), np.float32)
+    vertices[1, 0] = vertices[2, 1] = 1
+    vertices[3:, :2] = .25
+    vertices[4::2, 2] = 2  # Outside the projection bound, keep the local owner.
+    mesh = SimpleNamespace(vertices=vertices, faces=np.array([[0, 1, 2]], np.int32),
+                           area=np.array([.5], np.float32))
+    missing = np.arange(len(vertices)) >= 3
+    owners = missing.astype(np.int32)
+    components = Components(mesh, diffusion.adjacency(mesh, check))
+    skin = diffusion._empty_skin(len(vertices))
+    skin.weights[:3, 0] = 1
+    interpolate = binding._interpolate
+    sizes = []
+
+    def record(points, *args):
+        sizes.append(len(points))
+        return interpolate(points, *args)
+
+    monkeypatch.setattr(binding, "_interpolate", record)
+    binding.transfer(mesh, skin, missing, components, owners, np.ones(len(vertices)), 1., check)
+    assert max(sizes) <= 4096 and sum(sizes) == n
+    np.testing.assert_array_equal(skin.ids[3:, 0], np.arange(n) % 2)
+    np.testing.assert_array_equal(skin.weights[:, 0], 1)
+
+
 @pytest.mark.parametrize("scale,axis", [(1., 0), (17., 1), (.1, 2)])
 def test_remote_unheated_pieces_follow_supported_chain_only_on_near_ties(scale, axis):
     # A bent limb and a connector owned by the fork. The panel straddles
@@ -861,7 +889,7 @@ def test_cholmod_reuses_factor_and_restarts_failed_blocks(monkeypatch, failure):
 def test_asymmetric_diffusion_uses_both_triangles(monkeypatch):
     graph = diffusion.csr_matrix([[0., 1.], [2., 0.]])
     monkeypatch.setattr(diffusion, "_CHOLMOD_MIN_ROWS", 1)
-    monkeypatch.setattr(diffusion, "_cholmod_solver", lambda _: pytest.fail("asymmetric system"))
+    monkeypatch.setattr(diffusion, "_cholmod_solver", lambda *_: pytest.fail("asymmetric system"))
     skin = diffusion.SparseSkin(np.zeros((2, 4), np.int32), np.zeros((2, 4), np.float32))
     rows = np.arange(2)
     assert diffusion._solve(np.zeros((2, 3)), graph, np.ones(2), rows, rows, skin, 32, check)

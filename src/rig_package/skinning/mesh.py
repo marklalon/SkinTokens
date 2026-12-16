@@ -7,6 +7,8 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from ..skeleton.geometry import norm, unit
+from ..utils import cpu_workers
+from . import kernels
 
 
 @dataclass
@@ -49,12 +51,19 @@ class Components:
         return lower, upper
 
 
-def _oriented_keys(faces):
-    """Cyclic rotations of a triangle agree, reversed winding does not."""
+def _oriented_keys(faces, n):
+    """Cyclic rotations of a triangle agree, reversed winding does not.
+
+    Indices are below *n*. Pack them into one integer when they fit, which
+    compares much faster than raw bytes.
+    """
     start = faces.argmin(1)
     order = (start[:, None] + np.arange(3)) % 3
     rotated = np.take_along_axis(faces, order, axis=1)
-    return rotated.view(f"V{3 * faces.itemsize}").ravel()
+    if n ** 3 < 2 ** 63:
+        rotated = rotated.astype(np.int64)
+        return (rotated[:, 0] * n + rotated[:, 1]) * n + rotated[:, 2]
+    return np.ascontiguousarray(rotated).view(f"V{3 * faces.itemsize}").ravel()
 
 
 def match_layers(mesh, components, owners, heat, scale, check):
@@ -72,13 +81,16 @@ def match_layers(mesh, components, owners, heat, scale, check):
 
     check()
     donors = np.flatnonzero(lit[labels])
-    tree = cKDTree(mesh.vertices[donors])
+    # Most hidden vertices have no donor in range. A compact tree makes
+    # those failed searches far more expensive.
+    tree = cKDTree(mesh.vertices[donors], compact_nodes=False, balanced_tree=False)
     mapping = np.full(len(labels), -1, mesh.faces.dtype)
     rows = np.flatnonzero(hidden[labels])
-    for start in range(0, len(rows), 32768):
+    for start in range(0, len(rows), 65536):
         check()
-        block = rows[start:start + 32768]
-        gap, idx = tree.query(mesh.vertices[block], distance_upper_bound=.01 * scale)
+        block = rows[start:start + 65536]
+        gap, idx = tree.query(mesh.vertices[block], distance_upper_bound=.01 * scale,
+                              workers=cpu_workers())
         near = np.isfinite(gap)
         mapping[block[near]] = donors[idx[near]]
 
@@ -89,8 +101,9 @@ def match_layers(mesh, components, owners, heat, scale, check):
     if not len(faces):
         return
     check()
-    keys = _oriented_keys(mesh.faces[lit[components.parts]])
-    matched = np.isin(_oriented_keys(mapping[mesh.faces[faces]]), keys)
+    n = len(mesh.vertices)
+    keys = _oriented_keys(mesh.faces[lit[components.parts]], n)
+    matched = np.isin(_oriented_keys(mapping[mesh.faces[faces]], n), keys)
     faces = faces[matched]
     if not len(faces):
         return
@@ -121,6 +134,30 @@ def match_layers(mesh, components, owners, heat, scale, check):
     return rows[supported[rows] & (heat[rows] == 0)]
 
 
+def _group(keys):
+    """Label equal rows of *keys* by their bytes. Only the partition matters:
+    callers never depend on the order of the labels."""
+    grouped = kernels.group_rows(keys)
+    if grouped is not None:
+        return grouped[0], grouped[1]
+    keys = np.ascontiguousarray(keys)
+    _, pos, counts = np.unique(keys.view(f"V{keys.itemsize * keys.shape[1]}").ravel(),
+                               return_inverse=True, return_counts=True)
+    return pos.ravel(), counts
+
+
+def _pairs(edge):
+    """The two occurrences, in index order, of each key used exactly twice."""
+    grouped = kernels.group_rows(edge[:, None])
+    if grouped is not None:
+        _, counts, first, second = grouped
+        return first[counts == 2], second[counts == 2]
+    order = np.argsort(edge, kind="stable")
+    boundary = np.flatnonzero(np.r_[True, np.diff(edge[order]) != 0, True])
+    start = boundary[:-1][np.diff(boundary) == 2]
+    return order[start], order[start + 1]
+
+
 def _seams(vertices, faces, normals, ends):
     """Pair only unambiguous, oppositely oriented split edges in one instance."""
     n = len(vertices)
@@ -128,7 +165,7 @@ def _seams(vertices, faces, normals, ends):
     keys = np.empty((n, 4), np.float32)
     keys[:, :3] = vertices + 0.0  # canonicalize negative zero
     keys[:, 3] = np.searchsorted(ends, identity, side="right") if ends is not None else 0
-    _, pos, counts = np.unique(keys.view("V16").ravel(), return_inverse=True, return_counts=True)
+    pos, counts = _group(keys)
     duplicate = counts[pos] > 1
     if not duplicate.any():
         return identity
@@ -141,10 +178,7 @@ def _seams(vertices, faces, normals, ends):
     a, b = faces[face, corner], faces[face, (corner + 1) % 3]
     x, y = pos[a], pos[b]
     edge = np.minimum(x, y) * np.int64(n) + np.maximum(x, y)
-    order = np.argsort(edge, kind="stable")
-    boundary = np.flatnonzero(np.r_[True, np.diff(edge[order]) != 0, True])
-    start = boundary[:-1][np.diff(boundary) == 2]
-    i, j = order[start], order[start + 1]
+    i, j = _pairs(edge)
     pair = ((x[i] == y[j]) & ((normals[face[i]] * normals[face[j]]).sum(1) > -.5))
     i, j = i[pair], j[pair]
     u, v = np.r_[a[i], b[i]], np.r_[b[j], a[j]]
@@ -240,8 +274,7 @@ def _cut_links(a, b, face, normals, pos):
 def _stitch_cuts(vertices, faces, normals, original_faces, check):
     """Recover continuous cuts left by material and index-buffer splits."""
     n = len(vertices)
-    _, pos, counts = np.unique((vertices + 0.).view("V12").ravel(),
-                               return_inverse=True, return_counts=True)
+    pos, counts = _group(vertices + 0.)
     duplicate = counts[pos] > 1
     if not duplicate.any():
         return None
@@ -252,7 +285,7 @@ def _stitch_cuts(vertices, faces, normals, original_faces, check):
     if not len(face):
         return None
     a, b = faces[face, corner], faces[face, (corner + 1) % 3]
-    key = np.minimum(a, b) * np.int64(n) + np.maximum(a, b)
+    key = np.minimum(a, b).astype(np.int64) * n + np.maximum(a, b)
     order = np.argsort(key, kind="stable")
     start = np.flatnonzero(np.r_[True, np.diff(key[order]) != 0, True])
     first, uses = order[start[:-1]], np.diff(start)
@@ -289,7 +322,7 @@ def _stitch_cuts(vertices, faces, normals, original_faces, check):
     left, right = first[remaining[a[first]]], first[remaining[b[first]]]
     neighbors = np.r_[b[left], a[right]]
     opposite = np.r_[a[left], b[right]]
-    key = welded[neighbors] * np.int64(n) + pos[opposite]
+    key = welded[neighbors].astype(np.int64) * n + pos[opposite]
     _, first, group = np.unique(key, return_index=True, return_inverse=True)
     u, v = welded[opposite], welded[opposite[first[group]]]
     split = u != v
@@ -328,6 +361,16 @@ def build_mesh(asset, ends, check):
 def adjacency(mesh, check):
     """Positive cotangent conductances keep obtuse and skinny faces connected."""
     vertices, faces = mesh.vertices, mesh.faces
+    values = kernels.cotangents(vertices, faces, mesh.area)
+    if values is None:
+        values = _cotangents(vertices, faces, mesh.area, check)
+    n = len(vertices)
+    edges = csr_matrix((values.ravel(), (faces.ravel(), faces[:, [1, 2, 0]].ravel())),
+                       shape=(n, n))
+    return edges + edges.T
+
+
+def _cotangents(vertices, faces, area, check):
     values = np.empty((len(faces), 3), np.float32)
     for start in range(0, len(faces), 65536):
         check()
@@ -336,11 +379,8 @@ def adjacency(mesh, check):
         for i in range(3):
             a, b, c = p[:, i], p[:, (i + 1) % 3], p[:, (i + 2) % 3]
             dot = np.einsum("ij,ij->i", a - c, b - c)
-            values[block, i] = np.clip(dot / (4 * mesh.area[block]), .025, 5.)
-    n = len(vertices)
-    edges = csr_matrix((values.ravel(), (faces.ravel(), faces[:, [1, 2, 0]].ravel())),
-                       shape=(n, n))
-    return edges + edges.T
+            values[block, i] = np.clip(dot / (4 * area[block]), .025, 5.)
+    return values
 
 
 def couple_walls(mesh, graph, labels, surface, check):
@@ -353,7 +393,8 @@ def couple_walls(mesh, graph, labels, surface, check):
         a, b, c = points[faces].transpose(1, 0, 2)
         area_normal = np.cross(b - a, c - a)
         for corner in range(3):
-            np.add.at(normals, faces[:, corner], area_normal)
+            if not kernels.scatter_add(normals, faces[:, corner], area_normal):
+                np.add.at(normals, faces[:, corner], area_normal)
 
     # An inward ray crosses the material, whereas an outward ray could
     # bridge the air gap between touching limbs. Retain the original BVH

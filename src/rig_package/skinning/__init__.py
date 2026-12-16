@@ -1,4 +1,5 @@
 """CPU bone heat skinning for one selected, repaired skeleton."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import numpy as np
@@ -33,8 +34,38 @@ class _Solution:
         return result, stats
 
 
-def _solve(asset, surface, ends, check):
+_shared = None
+
+
+@contextmanager
+def shared_topology():
+    """Within one request, bind every candidate on the same welded mesh.
+
+    Candidates share the input arrays. The welded mesh, and the diffusion
+    graph cached on it, depend only on those arrays and instance ends.
+    """
+    global _shared
+    previous, _shared = _shared, {}
+    try:
+        yield
+    finally:
+        _shared = previous
+
+
+def _mesh(asset, ends, check):
+    if _shared is None:
+        return build_mesh(asset, ends, check)
+    key = (id(asset.vertices), id(asset.faces), np.asarray(ends).tobytes())
+    hit = _shared.get(key)
+    if hit is not None and hit[0] is asset.vertices and hit[1] is asset.faces:
+        return hit[2]
     mesh = build_mesh(asset, ends, check)
+    _shared[key] = (asset.vertices, asset.faces, mesh)
+    return mesh
+
+
+def _solve(asset, surface, ends, check):
+    mesh = _mesh(asset, ends, check)
     if not len(mesh.faces):
         raise GenerationError("no non-degenerate triangles for skinning")
     owners, distance, heat, reach = sources(asset, mesh, surface, check)

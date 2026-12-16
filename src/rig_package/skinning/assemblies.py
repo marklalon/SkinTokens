@@ -5,6 +5,7 @@ from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
 from ..skeleton.geometry import nearest_bones, norm, unit
+from . import kernels
 from .binding import _terminal_chains, _vertex_area
 
 
@@ -42,7 +43,13 @@ def _joint_shells(mesh, components, joints, check):
     # inspect edges of parts that actually matched a pivot.
     check()
     tri = mesh.faces[np.isin(components.parts, candidates)]
-    edges, incidence = np.unique(_edge_keys(tri, len(labels)), return_counts=True)
+    keys = _edge_keys(tri, len(labels)).ravel()
+    grouped = kernels.group_rows(keys[:, None])
+    if grouped is None:
+        edges, incidence = np.unique(keys, return_counts=True)
+    else:
+        _, incidence, first, _ = grouped
+        edges = keys[first]
     invalid = labels[edges[incidence != 2] // len(labels)]
     match[np.isin(match, invalid)] = -1
     return match, centers, radius, mass

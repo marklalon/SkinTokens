@@ -11,6 +11,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial.distance import cdist
 
 from ..appendages import area_probes, detect
+from ..utils import parallel_rows
 
 
 def norm(v):
@@ -199,11 +200,21 @@ class Surface:
         return distance, facing
 
     def cast_faces(self, points, directions):
-        hits = self.scene.run(np.ascontiguousarray(points, np.float32),
-                              np.ascontiguousarray(directions, np.float32), output=1)
-        hits["Ng"][hits["primID"] < 0] = 0
-        facing = (unit(hits["Ng"]) * directions).sum(axis=1)
-        return hits["tfar"], facing, hits["primID"]
+        points = np.ascontiguousarray(points, np.float32)
+        rays = np.ascontiguousarray(directions, np.float32)
+        tfar = np.empty(len(points), np.float32)
+        prim = np.empty(len(points), np.int32)
+        normal = np.empty((len(points), 3), np.float32)
+
+        # Embree releases the GIL. Each ray is traced independently.
+        def trace(rows):
+            hits = self.scene.run(points[rows], rays[rows], output=1)
+            tfar[rows], prim[rows], normal[rows] = hits["tfar"], hits["primID"], hits["Ng"]
+
+        parallel_rows(trace, len(points), min_chunk=4096)
+        normal[prim < 0] = 0
+        facing = (unit(normal) * directions).sum(axis=1)
+        return tfar, facing, prim
 
     def _find_symmetry(self, extent, normals):
         # Check the reflected surface itself, before looking at any bones.
