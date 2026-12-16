@@ -89,16 +89,26 @@ class Prediction:
     index: int = 0
     quality: dict | None = None
     chain_defect: bool = False
+    binding_parts: tuple | None = None
 
 
 def _predictions(candidates, mesh, cancellation, request_id, species=None):
     """Compare repaired candidates, retaining the same-batch export fallbacks."""
     from src.rig_package.skeleton.scoring import evaluate, finalize, rank, score_appendages
     from src.rig_package.skeleton.repair import finish_wings, repair
-    from src.rig_package.skeleton import regions
+    from src.rig_package.skeleton import mounted, regions
 
     check = cancellation.raise_if_cancelled
-    region = (getattr(mesh, "meta", None) or {}).get("region")
+    meta = getattr(mesh, "meta", None) or {}
+    region = meta.get("region")
+    layout = meta.get("mounted")
+    assembled = {}
+    if layout:
+        full = [row for row in candidates if row.index == 0]
+        for index, joints, parents, names, parts in mounted.assemble(layout, mesh, candidates, check):
+            full.append(Candidate(index, joints, parents, names))
+            assembled[index] = parts
+        candidates = full
     if region:
         local = list(regions.donors(region, (c for c in candidates if c.index >= region.global_count)))
         candidates = [c for c in candidates if c.index < region.global_count]
@@ -106,7 +116,15 @@ def _predictions(candidates, mesh, cancellation, request_id, species=None):
     surface.region = region
     # Keep a fixed set of reference peers for every repair. Only the final
     # ranking depends on the repaired candidates and appendage evidence.
-    repaired = [repair(surface, original, ranked, check) for original in ranked]
+    # Mounted candidates have already been repaired on their own surfaces.
+    # Keep the single connecting edge and the two local joint orders intact.
+    repaired = []
+    for original in ranked:
+        if original.index in assembled:
+            mount, rider = assembled[original.index]
+            repaired.append((original, [*mount.edits, *rider.edits, "merge_rider"]))
+        else:
+            repaired.append(repair(surface, original, ranked, check))
     if region:
         for i, (original, edits) in enumerate(repaired.copy()):
             check()
@@ -128,18 +146,21 @@ def _predictions(candidates, mesh, cancellation, request_id, species=None):
             result.parts["regional_legs"] = regions.coverage(region, result.asset)
             if result.parts["regional_legs"] < 4:
                 result.warnings.append("incomplete_regional_coverage")
-    repaired.sort(key=lambda pair: pair[0].key)
+    repaired.sort(key=lambda pair: (pair[0].index not in assembled, pair[0].key))
     logger.debug("[%s] skeleton ranking=%s excluded=%s", request_id,
                  [(r.index, r.score, r.parts) for r, _ in repaired], excluded)
     for result, repairs in repaired:
         check()
-        asset = finish_wings(result.asset, surface, repairs)
+        parts = assembled.get(result.index)
+        asset = result.asset if parts else finish_wings(result.asset, surface, repairs)
         quality = result.quality(repairs)
-        if region:
+        if parts:
+            quality["regional_legs"] = 4
+        elif region:
             quality["regional_legs"] = result.parts["regional_legs"]
         logger.info("[%s] candidate=%d quality=%s", request_id, result.index, quality)
         yield Prediction(asset, index=result.index, quality=quality,
-                         chain_defect=result.chain_defect > 0), surface
+                         chain_defect=result.chain_defect > 0, binding_parts=parts), surface
 
 
 def select_candidate(candidates: list[Candidate], mesh, *, species=None) -> Prediction:
@@ -181,6 +202,7 @@ def prepare_batch(scene, path, seed, transform, count, cancellation, request_id,
     """Shared by the server and the offline CLI's regional skeleton pass."""
     from src.data.seeding import sample_point_clouds, seeded_rng
     from src.rig_package.skeleton.regions import body_view
+    from src.rig_package.skeleton import mounted
     from src.rig_package.info.asset import Asset
     from src.rig_package.parser.glb import GlbParser
     from .geometry import character_scene
@@ -203,23 +225,32 @@ def prepare_batch(scene, path, seed, transform, count, cancellation, request_id,
     # Keep the normalized geometry on CPU for alignment with the input scene.
     mesh = Asset.from_data(vertices=asset.vertices, faces=asset.faces,
                            cls=asset.cls, path=asset.path)
-    view = body_view(mesh, (count + 1) // 2) if count >= 2 else None
-    if regional_only and view is None:
+    layout = mounted.detect(asset) if count >= 3 else None
+    view = body_view(mesh, (count + 1) // 2) if count >= 2 and not layout else None
+    if regional_only and not (view or layout):
         return None
-    full = view[0].global_count if view else count
     mesh.meta = {}
-    vertices, normals = sample_point_clouds(asset, transform.sampler, seed, full,
-                                             export_meta=mesh.meta)
-    if view:
-        import torch
+    views = [(asset, count)]
+    if layout:
+        mesh.meta["mounted"] = layout
+        (lower, _, _), (upper, _, _) = layout.views(mesh)
+        views = [(asset, 1), (lower, 1), (upper, count - 2)]
+    elif view:
         region, proxy = view
-        cancellation.raise_if_cancelled()
-        local_v, local_n = sample_point_clouds(proxy, transform.sampler, seed,
-                                               count - full, start_index=full)
-        vertices = torch.cat((vertices, local_v))
-        normals = torch.cat((normals, local_n))
         mesh.meta["region"] = region
-        logger.info("[%s] regional inference global=%d body=%d", request_id, full, count - full)
+        views = [(asset, region.global_count), (proxy, count - region.global_count)]
+    batches = []
+    start = 0
+    for source, size in views:
+        cancellation.raise_if_cancelled()
+        batches.append(sample_point_clouds(source, transform.sampler, seed, size,
+                                          start_index=start, export_meta=mesh.meta if start == 0 else None))
+        start += size
+    vertices, normals = batches[0]
+    if len(batches) > 1:
+        import torch
+        vertices, normals = (torch.cat(group) for group in zip(*batches))
+        logger.info("[%s] regional inference views=%s", request_id, [n for _, n in views])
     infer_input = InferInput(vertices=vertices.numpy(), normals=normals.numpy(),
                              cls=asset.cls)
     return infer_input, (scene, mesh, body, static)
@@ -474,8 +505,13 @@ def export_best(context, candidates, gen, reporter, *, auto_ground=None):
                 if not fallback:
                     reporter.report(85, "computing skin weights")
                 ends = np.cumsum([part.vertex_count for part in body.instances])
-                prediction.skin, stats = skinning.bind(
-                    prediction.asset, surface, ends, cancellation.raise_if_cancelled)
+                if prediction.binding_parts:
+                    prediction.skin, stats = skinning.bind_mounted(
+                        prediction.asset, mesh.meta["mounted"].rider, prediction.binding_parts,
+                        ends, cancellation.raise_if_cancelled)
+                else:
+                    prediction.skin, stats = skinning.bind(
+                        prediction.asset, surface, ends, cancellation.raise_if_cancelled)
                 skinning.quality.attach(prediction.quality, stats)
                 logger.info("[%s] candidate=%d skin=%s", request_id, prediction.index, stats)
                 if fallback and stats["stretch_p99"] >= fallback[1]["quality"]["skin"]["stretch_p99"]:

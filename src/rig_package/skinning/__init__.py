@@ -1,16 +1,39 @@
 """CPU bone heat skinning for one selected, repaired skeleton."""
+from dataclasses import dataclass
+
 import numpy as np
 
 from src.errors import GenerationError
+from ..glb_io import SparseSkin
 from . import quality
 from .binding import (isolate_supports, isolate_wings, limit_wall_spill,
                       panel_sources, prune, share_overlapping_tips, sources, transfer)
 from .diffusion import diffuse
-from .mesh import build_mesh
+from .mesh import Mesh, build_mesh
 
 
-def bind(asset, surface, ends, check):
-    """Return a SparseSkin in upload order and JSON-safe diagnostics."""
+@dataclass
+class _Solution:
+    mesh: Mesh
+    skin: SparseSkin
+    labels: np.ndarray
+    heat: np.ndarray
+    owners: np.ndarray
+    missing: np.ndarray
+    proxies: int
+    failed: int
+
+    def finish(self, asset, check):
+        rows = self.mesh.original_to_node
+        result = self.skin.take(rows)
+        quality.validate(result, self.mesh, asset.J)
+        stats = quality.measure(self.mesh, self.skin, asset, self.labels, self.heat, self.owners, check)
+        stats.update(fallback_ratio=float(self.missing[rows].mean()),
+                     proxy_components=self.proxies, failed_blocks=self.failed)
+        return result, stats
+
+
+def _solve(asset, surface, ends, check):
     mesh = build_mesh(asset, ends, check)
     if not len(mesh.faces):
         raise GenerationError("no non-degenerate triangles for skinning")
@@ -35,9 +58,41 @@ def bind(asset, surface, ends, check):
     skin.weights = np.take_along_axis(skin.weights, order, axis=1)
     skin.ids[skin.weights == 0] = 0
     check()
-    result = skin.take(mesh.original_to_node)
-    quality.validate(result, mesh, asset.J)
-    stats = quality.measure(mesh, skin, asset, components.labels, heat, owners, check)
-    stats.update(fallback_ratio=float(missing[mesh.original_to_node].mean()),
-                 proxy_components=proxies, failed_blocks=failed)
-    return result, stats
+    return _Solution(mesh, skin, components.labels, heat, owners, missing, proxies, failed)
+
+
+def bind(asset, surface, ends, check):
+    """Return a SparseSkin in upload order and JSON-safe diagnostics."""
+    return _solve(asset, surface, ends, check).finish(asset, check)
+
+
+def bind_mounted(asset, rider, parts, ends, check):
+    """Solve in isolation, then measure the assembled rig in the shared frame."""
+    nodes = np.empty(asset.N, np.int32)
+    sizes = np.diff(np.r_[0, ends])
+    results = []
+    offset = 0
+    for mask, part in zip((~rider, rider), parts):
+        local_ends = np.cumsum(sizes[mask[ends - 1]])
+        result = _solve(part.asset, part.surface, local_ends, check)
+        nodes[mask] = result.mesh.original_to_node + offset
+        offset += len(result.mesh.vertices)
+        results.append(result)
+
+    # The connecting edge only transmits motion through the hierarchy.
+    # It must never compete for heat on either surface.
+    a, b = results
+    split = parts[0].asset.J
+    ids = np.vstack((a.skin.ids, b.skin.ids + split))
+    weights = np.vstack((a.skin.weights, b.skin.weights))
+    ids[weights == 0] = 0
+    original = np.empty(offset, np.int32)
+    original[nodes] = np.arange(asset.N)
+    vertices = asset.vertices[original]
+    faces = np.vstack((a.mesh.faces, b.mesh.faces + len(a.mesh.vertices)))
+    area = np.r_[a.mesh.area * parts[0].scale ** 2, b.mesh.area * parts[1].scale ** 2]
+    mesh = Mesh(vertices, faces, area, nodes, original)
+    combined = _Solution(mesh, SparseSkin(ids, weights), np.r_[a.labels, b.labels + a.labels.max() + 1],
+                         np.r_[a.heat, b.heat], np.r_[a.owners, b.owners + split],
+                         np.r_[a.missing, b.missing], a.proxies + b.proxies, a.failed + b.failed)
+    return combined.finish(asset, check)

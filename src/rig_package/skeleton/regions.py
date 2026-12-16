@@ -11,21 +11,25 @@ from .geometry import nearest_bones, norm
 
 
 @dataclass(frozen=True)
-class Region:
+class Supports:
     # Each row is the positive X offset and Y coordinate of a mirrored pair.
     pairs: np.ndarray
     center: float
     floor: float
     height: float
     half_width: float
-    origin: np.ndarray
-    scale: float
-    global_count: int
-    feet: np.ndarray | None
 
     @property
     def spacing(self):
         return self.pairs[1, 1] - self.pairs[0, 1]
+
+
+@dataclass(frozen=True)
+class Region(Supports):
+    origin: np.ndarray
+    scale: float
+    global_count: int
+    feet: np.ndarray | None
 
 
 def _supports(vertices, faces, center, height, z):
@@ -65,6 +69,24 @@ def _supports(vertices, faces, center, height, z):
         return np.array(pairs), abs(x).max()
 
 
+def paired_sections(asset, center, floor, height, levels, tolerance):
+    sections = [_supports(asset.vertices, asset.faces, center, height, floor + t * height)
+                for t in levels]
+    if any(section is None for section in sections):
+        return
+    (a, left), (b, right) = sections
+    if np.max(abs(a - b)) <= tolerance * height:
+        return (a + b) / 2, max(left, right)
+
+
+def has_area(vertices, faces):
+    for start in range(0, len(faces), 65536):
+        a, b, c = vertices[faces[start:start + 65536]].transpose(1, 0, 2)
+        if np.any(norm(np.cross(b - a, c - a)) > 0):
+            return True
+    return False
+
+
 def body_view(asset, global_count):
     """Keep a shared trunk and four feet while masking outstretched arms or wings."""
     v, f = asset.vertices, asset.faces
@@ -73,13 +95,10 @@ def body_view(asset, global_count):
     if height <= 0 or depth < .3 * height or width < .5 * height:
         return
     center = (lo[0] + hi[0]) / 2
-    sections = [_supports(v, f, center, height, lo[2] + t * height) for t in (.115, .17)]
-    if any(section is None for section in sections):
+    sections = paired_sections(asset, center, lo[2], height, (.115, .17), .095)
+    if sections is None:
         return
-    if np.max(abs(sections[0][0] - sections[1][0])) > .095 * height:
-        return
-    pairs = (sections[0][0] + sections[1][0]) / 2
-    outside = max(section[1] for section in sections)
+    pairs, outside = sections
     half_width = 1.55 * outside
     # Require genuinely bilateral reach above the supports. A single prop,
     # or the normal breadth of a quadruped's shoulders, is insufficient.
@@ -102,13 +121,7 @@ def body_view(asset, global_count):
     lower, upper = points.min(0), points.max(0)
     origin = (lower + upper) / 2
     scale = (upper - lower).max() / 2
-    if scale < .35 * height:
-        return
-    for start in range(0, len(faces), 65536):
-        a, b, c = v[faces[start:start + 65536]].transpose(1, 0, 2)
-        if np.any(norm(np.cross(b - a, c - a)) > 0):
-            break
-    else:
+    if scale < .35 * height or not has_area(v, faces):
         return
     proxy = Asset.from_data(vertices=(v - origin) / scale, faces=faces,
                             cls=asset.cls, path=asset.path)
