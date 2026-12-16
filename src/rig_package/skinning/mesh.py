@@ -38,7 +38,15 @@ class Components:
             self.sheets[:] = False
         self.independent = np.zeros(count, bool)
         self.attachment = np.zeros(len(self.labels), bool)
-        self.body_layers = ()
+        self.body_layers = np.empty(0, np.int32)
+
+    def source_range(self, owners, active):
+        """Compare min and max to distinguish empty, rigid and mixed components."""
+        lower = np.full(len(self.size), owners.max() + 1, np.int32)
+        upper = np.full(len(self.size), -1, np.int32)
+        np.minimum.at(lower, self.labels[active], owners[active])
+        np.maximum.at(upper, self.labels[active], owners[active])
+        return lower, upper
 
 
 def _oriented_keys(faces):

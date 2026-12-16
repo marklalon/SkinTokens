@@ -361,7 +361,7 @@ def test_wall_spill_fades_only_paired_branches_and_preserves_strong_binding(axis
 
 
 @pytest.mark.parametrize("axis, scale", [(0, .1), (1, 1.), (2, 10.)])
-def test_solid_spill_is_local_to_unsupported_branches_and_components(axis, scale):
+def test_branch_projection_is_local_to_occluded_components(axis, scale):
     # Two pairs on different forks, with interleaved joint indices.
     def transform(points):
         return np.roll(np.array(points, float), axis, axis=1) * scale + 2
@@ -378,15 +378,26 @@ def test_solid_spill_is_local_to_unsupported_branches_and_components(axis, scale
     weights = np.array([[.25] * 4, [.4, .3, .1, .2], [.4, .3, .1, .2],
                         [.4, .2, .4, 0], [.6, .4, 0, 0], [.4, .3, .1, .2]])
     labels = np.array([0, 0, 0, 0, 0, 1])
-    distance, _ = binding.nearest_bones(points, joints, asset.parents)
+    mesh = SimpleNamespace(vertices=points, faces=np.empty((0, 3), int), area=np.empty(0))
+    graph = diffusion.csr_matrix((np.ones(4), (np.arange(4), np.arange(1, 5))), shape=(6, 6))
+    components = Components(mesh, graph)
+    np.testing.assert_array_equal(components.labels, labels)
+    owners = ids[:, 0]
     heat = np.ones(len(points))
-    skin = diffusion.SparseSkin(ids.copy(), weights.copy())
-    binding.limit_solid_spill(skin, points, asset, surface, labels, heat, distance, check)
-    np.testing.assert_array_equal(skin.weights, weights)
-
+    gaps = np.array([False, False])
+    assert binding.branch_limits(mesh, components, joints, asset.parents, surface,
+                                 owners, heat, gaps, check) is None
     heat[0] = 0
-    binding.limit_solid_spill(skin, points, asset, surface, labels, heat, distance, check)
-    dense = np.zeros((len(points), len(joints)))
+    gaps[0] = True
+    limits = binding.branch_limits(mesh, components, joints, asset.parents, surface,
+                                    owners, heat, gaps, check)
+    values = np.zeros((len(points), len(joints)))
+    np.add.at(values, (np.arange(len(points))[:, None], ids), weights)
+    skin = diffusion._empty_skin(len(points))
+    remaining = diffusion._solve_branches(lambda group: values[:, group], np.arange(len(joints)),
+                                         points, np.arange(len(points)), skin, limits, check)
+    assert not len(remaining)
+    dense = np.zeros_like(values)
     np.add.at(dense, (np.arange(len(points))[:, None], skin.ids), skin.weights)
     np.testing.assert_allclose(dense.sum(1), 1)
     np.testing.assert_allclose(dense[0, :2], [.5, .5])
@@ -395,10 +406,40 @@ def test_solid_spill_is_local_to_unsupported_branches_and_components(axis, scale
     np.testing.assert_allclose(dense[2, 2:], [0, 0, 0, .4, 0, 0, 0, .3])
     assert 0 < dense[3, 2] < .4 and dense[3, 2] == pytest.approx(2 * dense[3, 6])
     np.testing.assert_allclose(dense[4, [2, 6]], [.6, .4])
-    np.testing.assert_array_equal(skin.weights[5], weights[5])
+    np.testing.assert_allclose(dense[5], values[5])
 
 
-def test_unheated_bridge_between_mirrored_forks_recovers_trunk(monkeypatch):
+def test_branch_projection_keeps_trunk_below_cutoff_and_sums_entire_subtree():
+    # Two long, interleaved branches. A ninth column requires a second solve.
+    # The trunk and fork would both be lost to the first four limb weights.
+    parents = np.r_[-1, 0, 0, 0, np.arange(2, 18)]
+    joints = np.zeros((len(parents), 3))
+    joints[2:, 0] = np.tile([.2, -.2], 9)
+    joints[2:, 2] = np.repeat(np.arange(9), 2) * .1
+    surface = SimpleNamespace(axis=0, center=np.zeros(3), scale=1.)
+    branch = binding._mirrored_branches(joints, parents, surface)
+    limits = binding.BranchLimits(joints, parents, branch, np.ones(1, bool), 0, 0., 1.)
+    weights = np.array([[.02, .08, .15, .15, .14, .14] + [.32 / 14] * 14])
+    rows = np.array([0])
+    skin = diffusion._empty_skin(1)
+    calls = []
+
+    def solve(group):
+        calls.extend(group)
+        return weights[:, group]
+
+    remaining = diffusion._solve_branches(solve, np.arange(len(parents)), np.zeros((1, 3)),
+                                         rows, skin, limits, check)
+    diffusion._retain(skin, rows, remaining, solve(remaining))
+    assert sorted(calls) == list(range(len(parents)))
+    np.testing.assert_array_equal(skin.ids[0, :2], [0, 1])
+    np.testing.assert_allclose(skin.weights[0], [.92, .08, 0, 0])
+
+
+@pytest.mark.parametrize("proxy", [False, True])
+def test_unheated_bridge_between_mirrored_forks_recovers_trunk(monkeypatch, proxy):
+    if proxy:
+        monkeypatch.setattr(diffusion, "_FACTOR_BYTES", 60 * diffusion._BYTES_PER_ENTRY)
     # A continuous surface connecting four limbs. Only the ends see heat.
     asset = strip(11, joints=10)
     asset.vertices[:, 1] = np.sign(asset.vertices[:, 1]) * .2
@@ -869,7 +910,7 @@ def test_hidden_terminal_chain_needs_two_adjacent_sources_on_same_layer():
         if supported:
             heat[labels == 1] = 1
         binding.recover_sources(mesh, components, owners, heat, np.full(2 * n, .04),
-                                np.array([-1, 0, 1, 0]), 2.)
+                                np.array([-1, 0, 1, 0]), 2., check)
         assert np.all((heat[:n] > 0) == supported)
 
 

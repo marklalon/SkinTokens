@@ -1,4 +1,6 @@
 """Bone heat sources and transfer to detached or unreferenced geometry."""
+from dataclasses import dataclass
+
 import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
@@ -8,6 +10,7 @@ from ..skin_interp import select_top_k
 from ..skeleton.completion import panel_branches, wing_groups
 from ..skeleton.geometry import nearest_bones, norm, unit
 from ..skeleton.regions import branches
+from .mesh import match_layers
 
 
 def _smoothstep(t):
@@ -72,31 +75,6 @@ def _return_to_forks(skin, rows, roots, parents, fade):
     skin.weights[rows] = top / top.sum(1)[:, None]
 
 
-def _unsupported_branches(skin, branch, labels, width, heat, distance, check):
-    # Inspect the solve before transfer. An unheated vertex far from any
-    # bone, with only competing lateral subtrees in its four slots, has
-    # lost its trunk support. A single firmly attached limb is not evidence.
-    affected = {}
-    minimum = width.min()
-    for start in range(0, len(skin), 16384):
-        check()
-        block = slice(start, start + 16384)
-        rows = start + np.flatnonzero((heat[block] == 0) & (distance[block] > minimum))
-        if not len(rows):
-            continue
-        w = skin.weights[rows]
-        roots = branch[skin.ids[rows]]
-        mass = _branch_mass(roots, w)
-        mixed = ((roots != 0) | (w == 0)).all(1) & (mass.max(1) <= .8)
-        remote = distance[rows, None] > width[roots]
-        row, slot = np.nonzero(mixed[:, None] & remote & (mass > .1) & (w > 0))
-        found = roots[row, slot]
-        parts = labels[rows[row]]
-        for root in np.unique(found):
-            affected.setdefault(root, set()).update(np.unique(parts[found == root]))
-    return affected
-
-
 def _layer_plane(points, scale, check):
     """Nearby shells can hide the reflected surface from the global ray test."""
     center = (points.min(0) + points.max(0)) / 2
@@ -114,77 +92,66 @@ def _layer_plane(points, scale, check):
         return planes[0]
 
 
-def limit_solid_spill(skin, points, asset, surface, labels, heat, distance, check,
-                      layered=()):
-    """Recover torso influence where multiple limbs filled a gap in heat coverage."""
-    if surface.thin_shell:
-        return
+@dataclass
+class BranchLimits:
+    """Geometry shared by every solve block, indexed by joint and mesh vertex."""
+    joints: np.ndarray
+    parents: np.ndarray
+    branch: np.ndarray
+    eligible: np.ndarray
+    axis: int
+    center: float
+    scale: float
+
+    def excess(self, root, points, rows, mass, check):
+        """How much of this subtree's total weight should return to its fork?"""
+        moved = np.zeros_like(mass)
+        active = np.flatnonzero(self.eligible[rows] & (mass > 0) & (mass < 1))
+        if not len(active):
+            return moved
+        ids = np.flatnonzero(self.branch == root)
+        links = np.searchsorted(ids, self.parents[ids])
+        links[0] = -1  # The incoming connector rotates with the fork.
+        heads, links = _segments(self.joints[ids].astype(float), links, self.scale)
+        length = norm(heads[1:] - heads[links[1:]])
+        offset = self.joints[root, self.axis] - self.center
+        width = max(abs(offset), .04 * self.scale, np.median(length))
+        for start in range(0, len(active), 16384):
+            idx = active[start:start + 16384]
+            p = points[idx]
+            gap, _ = nearest_bones(p, heads, links, check)
+            lateral = (p[:, self.axis] - self.center) * np.sign(offset)
+            side = lateral / np.maximum(width, .65 * norm(p - self.joints[root]))
+            cap = np.minimum(side, 1.5 - gap / width).clip(0, 1)
+            # Keep firmly bound extremities even when they touch the midline.
+            moved[idx] = (mass[idx] - cap).clip(min=0) * (1 - _smoothstep((mass[idx] - .85) / .15))
+        return moved
+
+
+def branch_limits(mesh, components, joints, parents, surface, owners, heat, gaps, check):
+    """Constrain only surfaces with occlusion and competing mirrored sources."""
+    labels = components.labels
+    layers = components.body_layers
+    # Shared visibility evidence, separate diffusion graphs. A fully lit
+    # reference should have the same constraints as its occluded copies.
     if surface.axis is not None:
         plane = surface.axis, surface.center[surface.axis]
-    elif len(layered):
-        plane = _layer_plane(points[labels == layered[0]], surface.scale, check)
-        if plane is None:
-            return
+    elif len(layers):
+        plane = _layer_plane(mesh.vertices[labels == layers[0]], surface.scale, check)
+        gaps = np.zeros_like(gaps)
     else:
         return
-    joints, parents = asset.joints, asset.parents
+    gaps[layers] = True
+    if plane is None or not gaps.any():
+        return
     branch = _mirrored_branches(joints, parents, surface, plane)
     if not branch.any():
         return
-    axis, center = plane
-    offset = joints[:, axis] - center
-    width = np.maximum(abs(offset), .04 * surface.scale)
-    affected = {}
-    if surface.axis is not None:
-        affected = _unsupported_branches(skin, branch, labels, width, heat, distance, check)
-    # On repeated body layers the central heat has already been recovered.
-    # Mixed leg weights can still cross the plane even with a trunk slot.
-    if len(layered):
-        for root in np.unique(branch[branch != 0]):
-            affected.setdefault(root, set()).update(layered)
-    if not affected:
-        return
-
-    # Use the actual rotating segments, excluding the connector owned by
-    # the shared fork. Bound the total influence, preserving joint ratios.
-    segments = {}
-    for root, parts in affected.items():
-        ids = np.flatnonzero(branch == root)
-        links = np.searchsorted(ids, parents[ids])
-        links[0] = -1
-        heads, links = _segments(joints[ids].astype(float), links, surface.scale)
-        # A short connector can lead into a much longer chain.
-        length = norm(heads[1:] - heads[links[1:]])
-        width[root] = max(width[root], np.median(length))
-        segments[root] = heads, links, np.fromiter(parts, dtype=labels.dtype)
-    for start in range(0, len(skin), 16384):
-        check()
-        block = slice(start, start + 16384)
-        roots = branch[skin.ids[block]]
-        w = skin.weights[block]
-        fade = np.zeros_like(w)
-        for root in np.unique(roots):
-            if root not in segments:
-                continue
-            heads, links, parts = segments[root]
-            rows = np.flatnonzero(((roots == root) & (w > 0)).any(1))
-            rows = rows[np.isin(labels[start + rows], parts)]
-            if not len(rows):
-                continue
-            p = points[start + rows]
-            gap, _ = nearest_bones(p, heads, links, check)
-            # Longer lever arms need a wider transition near the plane.
-            lateral = (p[:, axis] - center) * np.sign(offset[root])
-            side = lateral / np.maximum(width[root], .65 * norm(p - joints[root]))
-            cap = np.minimum(side, 1.5 - gap / width[root]).clip(0, 1)
-            same = roots[rows] == root
-            total = (w[rows] * same).sum(1)
-            # Do not pull a firmly bound extremity back to the trunk.
-            excess = (total - cap).clip(min=0) / total
-            fade[rows] += same * (excess * (1 - _smoothstep((total - .85) / .15)))[:, None]
-        rows = np.flatnonzero(fade.any(1))
-        if len(rows):
-            _return_to_forks(skin, start + rows, roots[rows], parents, fade[rows])
+    roots = branch[owners]
+    lo, hi = components.source_range(roots, (heat > 0) & (roots != 0))
+    parts = gaps & (lo < hi) & ~components.independent
+    if parts.any():
+        return BranchLimits(joints, parents, branch, parts[labels], *plane, surface.scale)
 
 
 def limit_wall_spill(skin, points, joints, parents, surface, check):
@@ -597,29 +564,33 @@ def _terminal_chains(parents, degree):
     return chain, terminal
 
 
-def recover_sources(mesh, components, owners, heat, distance, parents, scale):
-    """Restore local constraints where layers hide an entire terminal chain."""
+def recover_sources(mesh, components, owners, heat, distance, parents, scale, check):
+    """Restore direct layer correspondences before inferring hidden chains."""
     labels, size = components.labels, components.size
     if len(size) < 2:
         return
+    restore = np.zeros(len(labels), bool)
+    copies = match_layers(mesh, components, owners, heat, scale, check)
+    if copies is not None:
+        restore[copies] = True
+    lit = (heat > 0) | restore
     body = labels == components.area.argmax()
     degree = np.bincount(parents[1:], minlength=len(parents))
     chain, terminal = _terminal_chains(parents, degree)
     near = distance < .055 * scale
     local = body & near
     total = np.bincount(owners[local], minlength=len(parents))
-    seen = np.bincount(owners[local & (heat > 0)], minlength=len(parents))
+    seen = np.bincount(owners[local & lit], minlength=len(parents))
     blocked = terminal & (total >= 8) & (seen < .05 * total)
     # Require two successive blocked joints visible together on a secondary
     # component. Isolated occlusions and regular limb contacts stay blocked.
-    rows = np.flatnonzero(~body & near & (heat > 0) & blocked[owners])
-    restore = np.zeros(len(labels), bool)
+    rows = np.flatnonzero(~body & near & lit & blocked[owners])
     if len(rows):
         key = labels[rows].astype(np.int64) * len(parents)
         parent = parents[owners[rows]]
         paired = (parent >= 0) & np.isin(key + parent, key + owners[rows])
         supported = np.unique(chain[owners[rows[paired]]])
-        restore = local & blocked[owners] & np.isin(chain[owners], supported)
+        restore |= local & blocked[owners] & np.isin(chain[owners], supported)
 
     # Long open sheets may surround a chain far beyond the solid surface.
     # A single visible corner must not rigidly pin the entire sheet.
@@ -630,7 +601,7 @@ def recover_sources(mesh, components, owners, heat, distance, parents, scale):
         hi = -lo
         np.minimum.at(lo, labels[rows], mesh.vertices[rows])
         np.maximum.at(hi, labels[rows], mesh.vertices[rows])
-        visible = np.bincount(labels[heat > 0], minlength=len(size))
+        visible = np.bincount(labels[lit], minlength=len(size))
         long = ((hi - lo).max(1) > .15 * scale) & (visible < .5 * size)
         rows = rows[long[labels[rows]] & terminal[owners[rows]]]
         if len(rows):

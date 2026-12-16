@@ -8,8 +8,8 @@ from scipy.sparse.linalg import splu
 
 from ..glb_io import SparseSkin
 from .assemblies import assembly_sources
-from .binding import _heat, recover_sources
-from .mesh import Components, adjacency, couple_walls, match_layers
+from .binding import branch_limits, recover_sources
+from .mesh import Components, adjacency, couple_walls
 
 try:
     from cvxopt import cholmod, matrix as dense_matrix, spmatrix
@@ -68,8 +68,17 @@ def _proxy(points, graph, budget, check):
     return coarse, assign, labels
 
 
-def _retain(skin, rows, group, values):
-    """Merge one group (joint IDs in ascending order) with previous winners."""
+def _retain(skin, rows, group, values, check=None):
+    """Merge a group of shared or per-row joint IDs with previous winners."""
+    ids = np.broadcast_to(group, values.shape)
+    for i in range(0, len(rows), 65536):
+        if check is not None:
+            check()
+        block = slice(i, i + 65536)
+        _retain_block(skin, rows[block], ids[block], values[block])
+
+
+def _retain_block(skin, rows, group, values):
     # Earlier groups win ties. On large meshes most distant joints cannot
     # displace even the fourth weight, so avoid sorting those rows.
     if len(rows) >= 1024:
@@ -81,11 +90,11 @@ def _retain(skin, rows, group, values):
             take = np.flatnonzero(improve)
             if not len(take):
                 return
-            rows, values = rows[take], values[take]
+            rows, group, values = rows[take], group[take], values[take]
     values = np.where(np.isfinite(values), values, 0).clip(0, 1)
     weights = np.column_stack((skin.weights[rows], values))
     order = np.argsort(-weights, axis=1, kind="stable")[:, :4]
-    ids = np.column_stack((skin.ids[rows], np.broadcast_to(group, values.shape)))
+    ids = np.column_stack((skin.ids[rows], group))
     skin.weights[rows] = np.take_along_axis(weights, order, axis=1)
     skin.ids[rows] = np.take_along_axis(ids, order, axis=1)
 
@@ -115,7 +124,7 @@ def _cholmod_solver(matrix):
     return solve
 
 
-def _solve(points, graph, heat, owners, rows, skin, budget, check):
+def _solve(points, graph, heat, owners, rows, skin, budget, check, limits=None):
     coarse, assign, labels = graph, None, None
     if graph.nnz + len(rows) > budget:
         coarse, assign, labels = _proxy(points, graph, budget, check)
@@ -128,6 +137,11 @@ def _solve(points, graph, heat, owners, rows, skin, budget, check):
     diagonal = coarse.astype(float, copy=False).sum(1).A1 + rhs.sum(1).A1
     matrix = diags(diagonal, format="csc") - coarse.tocsc()
     check()
+
+    def run(solve):
+        return _solve_groups(solve, rhs, joints, graph, labels, heat, owners, rows, skin,
+                             check, points, limits)
+
     # diffuse() only submits mixed components, each with positive heat.
     # Their screened graph Laplacians are positive definite. Guard against
     # asymmetric rounding during coarsening before using one triangle.
@@ -138,7 +152,7 @@ def _solve(points, graph, heat, owners, rows, skin, budget, check):
         except (ArithmeticError, RuntimeError, ValueError, TypeError):
             logger.warning("CHOLMOD factorization failed, retrying with SuperLU", exc_info=True)
         else:
-            if _solve_groups(solve, rhs, joints, graph, labels, heat, owners, rows, skin, check):
+            if run(solve):
                 return True
             del solve
             logger.warning("CHOLMOD solve failed, retrying with SuperLU")
@@ -147,30 +161,31 @@ def _solve(points, graph, heat, owners, rows, skin, budget, check):
         factor = splu(matrix, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.)
     except RuntimeError:
         return False
-    return _solve_groups(factor.solve, rhs, joints, graph, labels, heat, owners, rows, skin, check)
+    return run(factor.solve)
 
 
-def _solve_groups(solve, rhs, joints, graph, labels, heat, owners, rows, skin, check):
+class _SolveFailure(Exception):
+    """Only numerical failures may trigger a retry with another solver."""
+
+
+def _solve_groups(solve, rhs, joints, graph, labels, heat, owners, rows, skin, check, points, limits):
     if labels is not None:
         inverse = (1 / (graph.sum(1).A1 + heat)).astype(np.float32)
-    for start in range(0, len(joints), 8):
+
+    def values(group):
         check()
-        group = joints[start:start + 8]
         try:
             weights = solve(rhs[:, group].toarray(order="F"))
-            if not np.isfinite(weights).all():
-                raise ArithmeticError("non-finite diffusion solution")
-        except (ArithmeticError, RuntimeError, ValueError, TypeError):
-            # An earlier group may already have populated top-four slots.
-            skin.ids[rows] = 0
-            skin.weights[rows] = 0
-            return False
+        except (ArithmeticError, RuntimeError, ValueError, TypeError) as exc:
+            raise _SolveFailure from exc
+        if not np.isfinite(weights).all():
+            raise _SolveFailure("non-finite diffusion solution")
         if labels is not None:
             # Prolong and relax on the original triangles to soften cell edges.
             weights = weights.astype(np.float32)[labels]
             # A vertex has at most one heat source. Scatter just this
             # group's contributions instead of storing another N x 8 array.
-            heated = np.flatnonzero((owners >= group[0]) & (owners <= group[-1]) & (heat > 0))
+            heated = np.flatnonzero(np.isin(owners, group) & (heat > 0))
             columns = np.searchsorted(group, owners[heated])
             source = heat[heated].astype(np.float32)
             for _ in range(5):
@@ -182,10 +197,52 @@ def _solve_groups(solve, rhs, joints, graph, labels, heat, owners, rows, skin, c
                 update *= .75
                 weights += update
                 del update
-        for i in range(0, len(rows), 65536):
-            check()
-            _retain(skin, rows[i:i + 65536], group, weights[i:i + 65536])
+        return weights
+
+    try:
+        if limits is not None and limits.eligible[rows].any():
+            joints = _solve_branches(values, joints, points, rows, skin, limits, check)
+        for start in range(0, len(joints), 8):
+            group = joints[start:start + 8]
+            _retain(skin, rows, group, values(group), check)
+    except _SolveFailure:
+        # An earlier group may already have populated top-four slots.
+        skin.ids[rows] = 0
+        skin.weights[rows] = 0
+        return False
     return True
+
+
+def _solve_branches(values, joints, points, rows, skin, limits, check):
+    """Project complete subtrees before they compete with the trunk for four slots."""
+    # Root 0 marks unrestricted joints. Its parent -1 is not a fork.
+    roots = limits.branch[joints]
+    forks = limits.parents[roots]
+    local = np.arange(len(rows))
+    for fork in np.unique(forks[forks >= 0]):
+        # The fork may have no direct heat, or may itself be below the
+        # top-four cutoff. Combine its own solution and all returns once.
+        returned = values([fork])[:, 0].astype(float) if fork in joints else np.zeros(len(rows))
+        for root in np.unique(roots[forks == fork]):
+            ids = joints[roots == root]
+            mass = np.zeros(len(rows))
+            best = _empty_skin(len(rows))
+            for start in range(0, len(ids), 8):
+                group = ids[start:start + 8]
+                w = values(group)
+                mass += w.sum(1)
+                _retain(best, local, group, w, check)
+            moved = limits.excess(root, points, rows, mass, check)
+            returned += moved
+            # Uniform scaling preserves the ranking within a branch.
+            best.weights *= (1 - moved / np.maximum(mass, 1e-30))[:, None]
+            _retain(skin, rows, best.ids, best.weights, check)
+        _retain(skin, rows, fork, returned[:, None], check)
+    return joints[(roots == 0) & ~np.isin(joints, forks)]
+
+
+def _empty_skin(n):
+    return SparseSkin(np.zeros((n, 4), np.int32), np.zeros((n, 4), np.float32))
 
 
 def diffuse(mesh, owners, heat, check, surface=None, parents=None, distance=None, joints=None):
@@ -193,25 +250,19 @@ def diffuse(mesh, owners, heat, check, surface=None, parents=None, distance=None
     components = Components(mesh, graph)
     labels = components.labels
     count = len(components.size)
-    fixed = None
+    fixed = limits = None
     if surface is not None and surface.thin_shell:
         graph = couple_walls(mesh, graph, labels, surface, check)
     elif parents is not None:
         if joints is not None:
             fixed = assembly_sources(mesh, components, parents, joints, owners, heat, check)
-        # Restore local constraints before terminal-chain heuristics and
-        # the top-four solve can give the entire layer to a few extremities.
-        restore = match_layers(mesh, components, owners, heat, surface.scale, check)
-        if restore is not None:
-            heat[restore] = _heat(mesh, distance, surface.scale)[restore]
-        recover_sources(mesh, components, owners, heat, distance, parents, surface.scale)
+        gaps = np.bincount(labels[heat == 0], minlength=count) > 0
+        recover_sources(mesh, components, owners, heat, distance, parents, surface.scale, check)
+        if joints is not None:
+            limits = branch_limits(mesh, components, joints, parents, surface, owners, heat, gaps, check)
     n = len(labels)
-    skin = SparseSkin(np.zeros((n, 4), np.int32), np.zeros((n, 4), np.float32))
-    active = heat > 0
-    lower = np.full(count, owners.max() + 1, np.int32)
-    upper = np.full(count, -1, np.int32)
-    np.minimum.at(lower, labels[active], owners[active])
-    np.maximum.at(upper, labels[active], owners[active])
+    skin = _empty_skin(n)
+    lower, upper = components.source_range(owners, heat > 0)
 
     if fixed is not None:
         attached = fixed >= 0
@@ -240,7 +291,7 @@ def diffuse(mesh, owners, heat, check, surface=None, parents=None, distance=None
         rows = order[boundaries[start]:boundaries[end]]
         block = graph if len(rows) == n and count == 1 else graph[rows][:, rows]
         if not _solve(mesh.vertices[rows], block, heat[rows], owners[rows],
-                      rows, skin, budget, check):
+                      rows, skin, budget, check, limits):
             failed += 1
         start = end
     return skin, components, proxies, failed
