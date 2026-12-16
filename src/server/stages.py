@@ -207,7 +207,9 @@ def prepare_batch(scene, path, seed, transform, count, cancellation, request_id,
     if regional_only and view is None:
         return None
     full = view[0].global_count if view else count
-    vertices, normals = sample_point_clouds(asset, transform.sampler, seed, full)
+    mesh.meta = {}
+    vertices, normals = sample_point_clouds(asset, transform.sampler, seed, full,
+                                             export_meta=mesh.meta)
     if view:
         import torch
         region, proxy = view
@@ -216,7 +218,7 @@ def prepare_batch(scene, path, seed, transform, count, cancellation, request_id,
                                                count - full, start_index=full)
         vertices = torch.cat((vertices, local_v))
         normals = torch.cat((normals, local_n))
-        mesh.meta = {"region": region}
+        mesh.meta["region"] = region
         logger.info("[%s] regional inference global=%d body=%d", request_id, full, count - full)
     infer_input = InferInput(vertices=vertices.numpy(), normals=normals.numpy(),
                              cls=asset.cls)
@@ -387,6 +389,7 @@ def load(options: Optional[dict] = None) -> dict:
     the config a GPU worker reported, and no model."""
     import torch
     from src.data.transform import Transform
+    from src.rig_package.skeleton.geometry import distance_kernel
 
     options = options or {}
     threads = options.get("cpu_threads")
@@ -394,6 +397,7 @@ def load(options: Optional[dict] = None) -> dict:
         torch.set_num_threads(int(threads))
     state.candidate_count = options.get("candidate_count", config.candidate_count(config.BATCH_SLOTS))
     state.transform = Transform.parse(**options["predict_transform"])
+    distance_kernel()
     return {"stages": sorted(STAGES), "output_formats": [*config.OUTPUT_FORMATS, "skeleton"]}
 
 

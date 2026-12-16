@@ -77,7 +77,7 @@ def seeded_rng(seed: int | None):
 
 
 def sample_point_clouds(asset, sampler, seed: int, num_samples: int, *,
-                        start_index: int = 0) -> Tuple[Tensor, Tensor]:
+                        start_index: int = 0, export_meta=None) -> Tuple[Tensor, Tensor]:
     """Draw ``num_samples`` point clouds from ``asset`` (already transformed),
     cloud ``i`` under ``derive_seed(seed, start_index + i)``.
 
@@ -90,7 +90,7 @@ def sample_point_clouds(asset, sampler, seed: int, num_samples: int, *,
     # samplers on their own sampling paths.
     options = {}
     if isinstance(sampler, SamplerMix) and not asset.vertex_groups:
-        options["regions"] = sampling_regions(asset.vertices, asset.faces)
+        options["regions"] = sampling_regions(asset.vertices, asset.faces, export_meta=export_meta)
     vertices, normals = [], []
     for i in range(start_index, start_index + num_samples):
         with seeded_rng(derive_seed(seed, i)):

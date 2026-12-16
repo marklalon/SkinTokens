@@ -184,10 +184,17 @@ def detect(vertices, faces, probes, *, trace=False):
     return _thin_legs(vertices, faces, area, center, scale, wings, ids if trace else None)
 
 
-def sampling_regions(vertices, faces):
-    """Allocate at most a third of the existing point budget to local detail."""
+def sampling_regions(vertices, faces, *, export_meta=None):
+    """Allocate at most a third of the point budget to local detail.
+
+    Only the full, normalized mesh passes its export metadata here. Keep
+    probe positions and triangle IDs, dropping per-face areas and masks.
+    """
     probes = area_probes(vertices, faces)
-    features, legs = detect(vertices, faces, probes)
+    trace = export_meta is not None and vertices.dtype == np.float32
+    features, legs = detect(vertices, faces, probes, trace=trace)
+    if trace and probes is not None:
+        export_meta["surface_samples"] = (probes[0], probes[1], features)
     regions = []
     if legs is not None:
         regions.append((legs, 1 / 6))

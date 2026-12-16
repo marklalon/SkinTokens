@@ -708,6 +708,62 @@ def test_thick_fork_competes_only_for_visible_proximal_side_branch(occluded):
         assert distance[0] == pytest.approx(np.hypot(.2, .08))
 
 
+@pytest.mark.parametrize("failure", [None, "factor", "second_group", "nonfinite"])
+def test_cholmod_reuses_factor_and_restarts_failed_blocks(monkeypatch, failure):
+    pytest.importorskip("cvxopt.cholmod")
+    mesh = build_mesh(strip(24), None, check)
+    owners = np.arange(len(mesh.vertices)) % 11
+    heat = np.linspace(.1, 1., len(owners))
+    reference, _, _, failed = diffusion.diffuse(mesh, owners, heat, check)
+    assert not failed
+    monkeypatch.setattr(diffusion, "_CHOLMOD_MIN_ROWS", 1)
+    cholmod = diffusion.cholmod
+    options = cholmod.options.copy()
+    numeric, solve, lu = cholmod.numeric, cholmod.solve, diffusion.splu
+    calls = []
+
+    def factor(*args):
+        calls.append("factor")
+        if failure == "factor":
+            raise ArithmeticError("singular")
+        return numeric(*args)
+
+    def group(f, rhs):
+        calls.append("group")
+        if calls.count("group") == 2:
+            if failure == "second_group":
+                raise RuntimeError("solve failed")
+            if failure == "nonfinite":
+                rhs[0] = np.nan
+                return
+        solve(f, rhs)
+
+    def fallback(*args, **kwargs):
+        calls.append("lu")
+        return lu(*args, **kwargs)
+
+    monkeypatch.setattr(cholmod, "numeric", factor)
+    monkeypatch.setattr(cholmod, "solve", group)
+    monkeypatch.setattr(diffusion, "splu", fallback)
+    skin, _, _, failed = diffusion.diffuse(mesh, owners, heat, check)
+    assert not failed and cholmod.options == options
+    assert calls.count("factor") == 1
+    assert calls.count("group") == (0 if failure == "factor" else 2)
+    assert calls.count("lu") == int(failure is not None)
+    np.testing.assert_array_equal(skin.ids, reference.ids)
+    np.testing.assert_allclose(skin.weights, reference.weights, atol=1e-7)
+
+
+def test_asymmetric_diffusion_uses_both_triangles(monkeypatch):
+    graph = diffusion.csr_matrix([[0., 1.], [2., 0.]])
+    monkeypatch.setattr(diffusion, "_CHOLMOD_MIN_ROWS", 1)
+    monkeypatch.setattr(diffusion, "_cholmod_solver", lambda _: pytest.fail("asymmetric system"))
+    skin = diffusion.SparseSkin(np.zeros((2, 4), np.int32), np.zeros((2, 4), np.float32))
+    rows = np.arange(2)
+    assert diffusion._solve(np.zeros((2, 3)), graph, np.ones(2), rows, rows, skin, 32, check)
+    np.testing.assert_allclose(skin.weights[:, :2], [[.75, .25], [.5, .5]])
+
+
 def test_failed_factorization_is_visible_and_never_silently_binds_to_root(monkeypatch):
     def singular(*args, **kwargs):
         raise RuntimeError("singular matrix")

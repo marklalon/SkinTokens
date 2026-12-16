@@ -376,6 +376,28 @@ def test_distance_to_segment_interior_and_endpoints_with_zero_edge():
     np.testing.assert_allclose(distances, [1, .5, .2])
 
 
+def test_compiled_distance_matches_scipy_across_blocks(monkeypatch):
+    from src.rig_package.skeleton import geometry
+
+    pytest.importorskip("numba")
+    assert geometry.distance_kernel() is not None
+    rng = np.random.default_rng(16)
+    points = rng.normal(size=(4097, 6)).astype(np.float32)[:, ::2]
+    joints = rng.normal(size=(32, 3))
+    parents = np.r_[-1, np.zeros(31, dtype=np.int32)].astype(np.int32)
+    joints[1] = joints[0]  # zero length
+    joints[3] = joints[2]  # exact tie
+    points[::100] = joints[2]
+    points.flags.writeable = False
+    checks = []
+    fast = nearest_bones(points, joints, parents, lambda: checks.append(1))
+    assert len(checks) > 1
+    monkeypatch.setattr(geometry, "distance_kernel", lambda: None)
+    reference = nearest_bones(points, joints, parents)
+    np.testing.assert_array_equal(fast[0], reference[0])
+    np.testing.assert_array_equal(fast[1], reference[1])
+
+
 def test_nearest_bones_preserves_first_tie_across_point_blocks():
     rng = np.random.default_rng(42)
     points = rng.normal(size=(4097, 3))

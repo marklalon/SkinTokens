@@ -211,6 +211,7 @@ def test_views_share_batch_budget_and_keep_per_row_seeds(monkeypatch, count, ful
     from src.data.seeding import sample_point_clouds
     from src.data.transform import Transform
     from src.rig_package.parser.glb import GlbParser
+    from src.rig_package.skeleton import geometry
 
     asset = character()
     transform = Transform(sampler=SamplerMix(512, 0))
@@ -224,7 +225,15 @@ def test_views_share_batch_budget_and_keep_per_row_seeds(monkeypatch, count, ful
         np.testing.assert_array_equal(batch.vertices[indices], v.numpy()[indices])
         np.testing.assert_array_equal(batch.normals[indices], n.numpy()[indices])
     mesh = stages.unpack(stages.pack(context))[1]
+    # Export reuses the full mesh's evidence, even when the last cloud
+    # sampled during prepare was from a regional crop.
+    expected = geometry.Surface(asset)
+    monkeypatch.setattr(geometry, "area_probes", lambda *args: pytest.fail("recomputed probes"))
+    actual = geometry.Surface(mesh)
+    np.testing.assert_array_equal(actual.points, expected.points)
+    np.testing.assert_array_equal(actual.weights, expected.weights)
+    assert actual.appendages.wing_fraction == expected.appendages.wing_fraction
     if count == 1:
-        assert mesh.meta is None
+        assert "region" not in mesh.meta
     else:
         assert mesh.meta["region"].global_count == full

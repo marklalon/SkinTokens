@@ -1,4 +1,6 @@
 """Screened Laplacian solves. Keep only four influences per output row."""
+import logging
+
 import numpy as np
 from scipy.sparse import csr_matrix, diags
 from scipy.sparse.csgraph import connected_components
@@ -8,6 +10,16 @@ from ..glb_io import SparseSkin
 from .assemblies import assembly_sources
 from .binding import recover_sources
 from .mesh import Components, adjacency, couple_walls
+
+try:
+    from cvxopt import cholmod, matrix as dense_matrix, spmatrix
+except (ImportError, OSError):
+    cholmod = None
+
+logger = logging.getLogger(__name__)
+
+# Small components rarely amortize the conversion to CVXOPT.
+_CHOLMOD_MIN_ROWS = 1024
 
 
 # Estimate two factors with fill-in, indices and work space. This controls
@@ -78,6 +90,31 @@ def _retain(skin, rows, group, values):
     skin.ids[rows] = np.take_along_axis(ids, order, axis=1)
 
 
+def _cholmod_solver(matrix):
+    """Factor once for all RHS groups. CHOLMOD reads only one triangle."""
+    coo = matrix.tocoo(copy=False)
+    system = spmatrix(coo.data, coo.row, coo.col, size=coo.shape)
+    # Simplicial LDL^T avoids supernodal overhead for our narrow RHS groups.
+    # CPU workers process one request at a time. Restore CVXOPT's global option.
+    previous = cholmod.options.get("supernodal")
+    try:
+        cholmod.options["supernodal"] = 0
+        factor = cholmod.symbolic(system)
+        cholmod.numeric(system, factor)
+    finally:
+        if previous is None:
+            cholmod.options.pop("supernodal", None)
+        else:
+            cholmod.options["supernodal"] = previous
+
+    def solve(rhs):
+        result = dense_matrix(rhs)
+        cholmod.solve(factor, result)
+        return np.asarray(result)
+
+    return solve
+
+
 def _solve(points, graph, heat, owners, rows, skin, budget, check):
     coarse, assign, labels = graph, None, None
     if graph.nnz + len(rows) > budget:
@@ -91,21 +128,44 @@ def _solve(points, graph, heat, owners, rows, skin, budget, check):
     diagonal = coarse.astype(float, copy=False).sum(1).A1 + rhs.sum(1).A1
     matrix = diags(diagonal, format="csc") - coarse.tocsc()
     check()
+    # diffuse() only submits mixed components, each with positive heat.
+    # Their screened graph Laplacians are positive definite. Guard against
+    # asymmetric rounding during coarsening before using one triangle.
+    if (cholmod is not None and matrix.shape[0] >= _CHOLMOD_MIN_ROWS
+            and (matrix != matrix.T).nnz == 0):
+        try:
+            solve = _cholmod_solver(matrix)
+        except (ArithmeticError, RuntimeError, ValueError, TypeError):
+            logger.warning("CHOLMOD factorization failed, retrying with SuperLU", exc_info=True)
+        else:
+            if _solve_groups(solve, rhs, joints, graph, labels, heat, owners, rows, skin, check):
+                return True
+            del solve
+            logger.warning("CHOLMOD solve failed, retrying with SuperLU")
+        check()
     try:
         factor = splu(matrix, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.)
     except RuntimeError:
         return False
-    if assign is not None:
+    return _solve_groups(factor.solve, rhs, joints, graph, labels, heat, owners, rows, skin, check)
+
+
+def _solve_groups(solve, rhs, joints, graph, labels, heat, owners, rows, skin, check):
+    if labels is not None:
         inverse = (1 / (graph.sum(1).A1 + heat)).astype(np.float32)
     for start in range(0, len(joints), 8):
         check()
         group = joints[start:start + 8]
         try:
-            weights = factor.solve(rhs[:, group].toarray(order="F"))
-        except RuntimeError:
+            weights = solve(rhs[:, group].toarray(order="F"))
+            if not np.isfinite(weights).all():
+                raise ArithmeticError("non-finite diffusion solution")
+        except (ArithmeticError, RuntimeError, ValueError, TypeError):
+            # An earlier group may already have populated top-four slots.
+            skin.ids[rows] = 0
             skin.weights[rows] = 0
             return False
-        if assign is not None:
+        if labels is not None:
             # Prolong and relax on the original triangles to soften cell edges.
             weights = weights.astype(np.float32)[labels]
             # A vertex has at most one heat source. Scatter just this

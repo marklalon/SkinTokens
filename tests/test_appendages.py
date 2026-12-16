@@ -107,6 +107,22 @@ def crossed():
                      ["leg_0", "thorax", "body", "tail", "a", "b", "c", "d"])
 
 
+def test_surface_samples_keep_thin_legs_and_panels_without_changing_clouds():
+    asset = insect()
+    sampler = SamplerMix(1024, 0)
+    reference = sample_point_clouds(asset, sampler, 73, 2)
+    expected = select_candidate([crossed()], asset)
+    asset.meta = {}
+    sampled = sample_point_clouds(asset, sampler, 73, 2, export_meta=asset.meta)
+    assert all(torch.equal(a, b) for a, b in zip(sampled, reference))
+    features = Surface(asset).appendages
+    assert len(features.legs) == 6 and len(features.panels) == 4
+    actual = select_candidate([crossed()], asset)
+    assert actual.quality == expected.quality
+    np.testing.assert_array_equal(actual.asset.joints, expected.asset.joints)
+    np.testing.assert_array_equal(actual.asset.parents, expected.asset.parents)
+
+
 def test_completes_independent_legs_and_panels_without_touching_the_body():
     asset, row = insect(), crossed()
     result = select_candidate([row], asset)

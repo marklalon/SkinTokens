@@ -274,6 +274,12 @@ python load_test.py compare "$env:TEMP/skintokens-before.json" "$env:TEMP/skinto
 Save a baseline report as `skintokens-before.json` in the same temporary
 directory before changing the server configuration and running the comparison.
 
+CPU workers compile the Numba bone-distance kernel at startup and reuse the
+full mesh's surface samples during skeleton scoring. If compilation is
+unavailable, scoring uses SciPy. For skinning, symmetric diffusion blocks
+with at least 1,024 rows use CHOLMOD through CVXOPT. Smaller or asymmetric
+blocks use SuperLU, which also retries a block if CHOLMOD fails.
+
 A GPU worker runs one request at a time. `SKINTOKENS_BATCH_SLOTS` sets the
 number of candidate point clouds drawn from that request (1–4, default 4).
 The CUDA decoder prefills them together, then replays graphs sized to the

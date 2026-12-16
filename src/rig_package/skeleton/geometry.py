@@ -1,5 +1,8 @@
 """Request-local surface and volume evidence, shared across skeletons and edits."""
 
+import logging
+from functools import cache
+
 import numpy as np
 from embreex.mesh_construction import TriangleMesh
 from embreex.rtcore_scene import EmbreeScene
@@ -27,6 +30,54 @@ def distinct_tips(points):
     return points[keep]
 
 
+def _nearest_block(xyz, joints, start, length2):
+    """Fuse projections and the stable minimum without a segment matrix."""
+    n = xyz.shape[1]
+    best = np.full(n, np.inf)
+    owners = np.ones(n, np.int64)
+    d2 = np.empty((len(joints), n), np.float64)
+    for k in range(len(joints)):
+        for i in range(n):
+            dx = joints[k, 0] - xyz[0, i]
+            dy = joints[k, 1] - xyz[1, i]
+            dz = joints[k, 2] - xyz[2, i]
+            d2[k, i] = dx * dx + dy * dy + dz * dz
+    for k in range(len(start)):
+        length = length2[k]
+        if length == 0:
+            continue
+        denom = max(length, 1e-20)
+        a = start[k]
+        for i in range(n):
+            d = d2[a, i]
+            twice_dot = d + length - d2[k + 1, i]
+            t = min(max(twice_dot * .5 / denom, 0.), 1.)
+            segment = d + t * (t * length - twice_dot)
+            if segment < best[i]:
+                best[i] = segment
+                owners[i] = k + 1
+    return np.sqrt(np.maximum(best, 0.)), owners
+
+
+@cache
+def distance_kernel():
+    """Compile one signature at CPU worker startup, including read-only inputs."""
+    try:
+        from numba import config, njit, types
+
+        if config.DISABLE_JIT:
+            return None
+        coords = types.Array(types.float64, 2, "C", readonly=True)
+        indices = types.Array(types.int64, 1, "C", readonly=True)
+        lengths = types.Array(types.float64, 1, "C", readonly=True)
+        # Keep the arithmetic order of the SciPy path, including at ties.
+        return njit((coords, coords, indices, lengths))(_nearest_block)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Bone distance kernel unavailable, using SciPy", exc_info=True)
+        return None
+
+
 def nearest_bones(points, joints, parents, check=None):
     """Exact point-to-segment distances. Bound scratch space for long decodes."""
     start = parents[1:]
@@ -35,12 +86,26 @@ def nearest_bones(points, joints, parents, check=None):
     # Work on contiguous point vectors per bone, keeping the distance and
     # projection buffers small enough to reuse between arithmetic passes.
     block_size = max(1, 32_768 // len(start))
-    length2 = length2[:, None]
-    denom = np.maximum(length2, 1e-20)
+    kernel = None
+    if (joints.dtype == np.float64 and joints.shape == (len(parents), 3)
+            and points.ndim == 2 and points.shape[1] == 3 and length2.ndim == 1):
+        kernel = distance_kernel()
+    if kernel is not None:
+        joints = np.ascontiguousarray(joints)
+        start = np.ascontiguousarray(start, np.int64)
+    else:
+        length2 = length2[:, None]
+        denom = np.maximum(length2, 1e-20)
     for i in range(0, len(points), block_size):
         if check is not None:
             check()
         block = points[i:i + block_size]
+        if kernel is not None:
+            xyz = np.ascontiguousarray(block.T, np.float64)
+            distance, owner = kernel(xyz, joints, start, length2)
+            distances.append(distance)
+            owners.append(owner)
+            continue
         d2 = cdist(joints, block, "sqeuclidean")
         segment = d2[start]
         twice_dot = segment + length2
@@ -56,8 +121,7 @@ def nearest_bones(points, joints, parents, check=None):
     return np.concatenate(distances), np.concatenate(owners)
 
 
-def _sample(vertices, faces, probes):
-    points, ids, _ = probes
+def _sample(vertices, faces, points, ids):
     a, b, c = vertices[faces[ids]].transpose(1, 0, 2)
     normals = unit(np.cross(b - a, c - a))
 
@@ -88,15 +152,20 @@ class Surface:
         self.thin_shell = False
         self.faces = faces
         self.scene = None
-        probes = area_probes(vertices, faces)
-        self.appendages, _ = detect(vertices, faces, probes, trace=True)
-        if probes is None:
-            self.points = vertices[:4096]
-            self.radius = np.full(len(self.points), self.scale * 0.04)
-            self.weights = np.ones(len(self.points))
-            return
+        samples = (getattr(mesh, "meta", None) or {}).get("surface_samples")
+        if samples is None:
+            probes = area_probes(vertices, faces)
+            self.appendages, _ = detect(vertices, faces, probes, trace=True)
+            if probes is None:
+                self.points = vertices[:4096]
+                self.radius = np.full(len(self.points), self.scale * 0.04)
+                self.weights = np.ones(len(self.points))
+                return
+            points, ids, _ = probes
+        else:
+            points, ids, self.appendages = samples
 
-        self.points, normals, weights = _sample(vertices, faces, probes)
+        self.points, normals, weights = _sample(vertices, faces, points, ids)
         self.scene = EmbreeScene()
         self.triangles = TriangleMesh(self.scene, vertices, faces)
         # Cast from just inside the surface. A trustworthy opposite wall
