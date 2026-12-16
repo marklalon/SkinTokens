@@ -155,7 +155,8 @@ def _predictions(candidates, mesh, cancellation, request_id, species=None):
         asset = result.asset if parts else finish_wings(result.asset, surface, repairs)
         quality = result.quality(repairs)
         if parts:
-            quality["regional_legs"] = 4
+            quality["regional_legs"] = len(layout.feet)
+            quality["regional_wings"] = len(layout.tips)
         elif region:
             quality["regional_legs"] = result.parts["regional_legs"]
         logger.info("[%s] candidate=%d quality=%s", request_id, result.index, quality)
@@ -492,7 +493,8 @@ def export_best(context, candidates, gen, reporter, *, auto_ground=None):
     reporter.report(85, "scoring skeletons")
     fallback = None
     for prediction, surface in _predictions(candidates, mesh, cancellation, request_id, gen.species):
-        complete = prediction.quality.get("regional_legs") == 4 and not prediction.chain_defect
+        complete = (prediction.binding_parts is not None
+                    or prediction.quality.get("regional_legs") == 4) and not prediction.chain_defect
         if fallback and not complete:
             break
         try:

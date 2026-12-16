@@ -11,25 +11,21 @@ from .geometry import nearest_bones, norm
 
 
 @dataclass(frozen=True)
-class Supports:
+class Region:
     # Each row is the positive X offset and Y coordinate of a mirrored pair.
     pairs: np.ndarray
     center: float
     floor: float
     height: float
     half_width: float
-
-    @property
-    def spacing(self):
-        return self.pairs[1, 1] - self.pairs[0, 1]
-
-
-@dataclass(frozen=True)
-class Region(Supports):
     origin: np.ndarray
     scale: float
     global_count: int
     feet: np.ndarray | None
+
+    @property
+    def spacing(self):
+        return self.pairs[1, 1] - self.pairs[0, 1]
 
 
 def _supports(vertices, faces, center, height, z):

@@ -181,14 +181,19 @@ def test_short_donor_needs_low_section_to_extend_terminal():
     assert result.J == a.J + 8
 
 
-def test_skin_stretch_fallback_only_compares_complete_predictions(monkeypatch):
+@pytest.mark.parametrize("mounted_legs", [None, 2, 0])
+def test_skin_stretch_fallback_only_compares_complete_predictions(monkeypatch, mounted_legs):
     from src.rig_package import skinning
 
     mesh, region, base, local = setup_rows()
     predictions = []
     for index, legs in enumerate([4, 4, 2]):
+        parts = None
+        if mounted_legs is not None and index < 2:
+            legs, parts = mounted_legs, ("mount", "rider")
         q = dict(regional_legs=legs, warnings=[], confidence="medium")
-        predictions.append((stages.Prediction(index, index=index, quality=q), SimpleNamespace(region=region)))
+        prediction = stages.Prediction(index, index=index, quality=q, binding_parts=parts)
+        predictions.append((prediction, SimpleNamespace(region=region)))
     monkeypatch.setattr(stages, "_predictions", lambda *args: iter(predictions))
     calls = []
 
@@ -198,6 +203,8 @@ def test_skin_stretch_fallback_only_compares_complete_predictions(monkeypatch):
                           fallback_ratio=0, failed_blocks=0, cross_branch=0, cross_component=0)
 
     monkeypatch.setattr(skinning, "bind", bind)
+    monkeypatch.setattr(skinning, "bind_mounted", bind)
+    mesh.meta["mounted"] = SimpleNamespace(rider=None)
     monkeypatch.setitem(stages.STAGES, "export", lambda preds, *args, **kwargs: [bytes([preds[0].index])])
     reporter = stages.ProgressReporter("-", stages.Cancellation())
     context = (None, mesh, SimpleNamespace(instances=[]), None)

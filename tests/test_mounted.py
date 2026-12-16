@@ -13,15 +13,38 @@ from src.server import stages
 from src.server.stages import Candidate
 
 
-def character():
+def character(*, pairs=(.32, -.32), wings=False, toe_height=0, split=0):
     def box(center, size):
         return trimesh.creation.box(extents=size).apply_translation(center)
 
-    legs = [box([x, y, .2], [.06, .06, .4]) for x in (-.1, .1) for y in (-.32, .32)]
+    mount = [box([0, 0, .47], [.32, .94, .26])]
+    for x in (-.1, .1):
+        for y in pairs:
+            if split:
+                # The toe boxes share only their outer top corners with the leg.
+                mount.extend(box([x, y + dy, split / 2], [.06, .04, split])
+                             for dy in (-.06, .06))
+                mount.append(box([x, y, (.4 + split) / 2], [.06, .16, .4 - split]))
+            else:
+                mount.append(box([x, y, .2], [.06, .06, .4]))
+    if toe_height:
+        # Detached pieces lie on the ground in front of the feet.
+        mount.extend(box([x, min(pairs) - .12, toe_height / 2], [.06, .04, toe_height])
+                     for x in (-.1, .1))
+    if len(pairs) == 1:
+        # A long tail and a raised head close to the rider's maximum height.
+        mount.extend([box([0, .65, .44], [.09, .5, .08]),
+                      box([0, -.44, .66], [.12, .12, .52])])
+    if wings:
+        # The wing tips are higher than the rider. No standing feet are needed.
+        for sign in (-1, 1):
+            wing = box([0, 0, 0], [1.2, .24, .04])
+            wing.apply_transform(trimesh.transformations.rotation_matrix(-sign * .6, [0, 1, 0]))
+            mount.append(wing.apply_translation([sign * .56, 0, .84]))
     boots = [box([x, 0, .42], [.08, .09, .36]) for x in (-.18, .18)]
     # Interleave the two groups in upload order. The boots overlap the body.
     parts = [trimesh.util.concatenate([box([0, 0, .79], [.32, .22, .42]), *boots]),
-             trimesh.util.concatenate([box([0, 0, .47], [.32, .94, .26]), *legs]),
+             trimesh.util.concatenate(mount),
              box([0, .11, .66], [.34, .04, .38]), box([0, .49, .43], [.05, .14, .05])]
     shape = trimesh.util.concatenate(parts)
     return Asset.from_data(vertices=np.array(shape.vertices, np.float32),
@@ -30,13 +53,17 @@ def character():
                            face_bias=np.cumsum([len(p.faces) for p in parts]))
 
 
-def rows(mesh, layout):
+def rows(mesh, layout, *, anchors=(0, 2), wings=False):
     points = [[0, .32, .46], [0, 0, .46], [0, -.32, .46]]
     parents = [-1, 0, 1]
-    for anchor in (0, 2):
+    for anchor in anchors:
         for side in (-1, 1):
             parents.extend([anchor, len(points), len(points) + 1])
             points.extend([[side * .1, points[anchor][1], z] for z in (.4, .22, .04)])
+    if wings:
+        for side in (-1, 1):
+            parents.extend([1, len(points), len(points) + 1])
+            points.extend([[side * x, 0, z] for x, z in ((.12, .55), (.56, .84), (1., 1.14))])
     upper = [[0, 0, .6], [0, 0, .75], [0, 0, .94],
              [.16, 0, .54], [.18, 0, .26], [-.16, 0, .54], [-.18, 0, .26]]
     lower_view, upper_view = layout.views(mesh)
@@ -52,14 +79,22 @@ def rows(mesh, layout):
             candidate(2, upper, [-1, 0, 1, 0, 3, 0, 5], upper_view))
 
 
-def test_mounted_join_and_skin_preserve_both_frames_and_instance_order():
-    mesh = character()
+@pytest.mark.parametrize("pairs, anchors, wings", [
+    pytest.param((.32, -.32), (0, 2), False, id="quadruped"),
+    pytest.param((0,), (1,), False, id="biped-dinosaur"),
+    pytest.param((), (), True, id="flying-pterosaur"),
+    pytest.param((0,), (1,), True, id="standing-pterosaur"),
+])
+def test_mounted_join_and_skin_preserve_both_frames_and_instance_order(pairs, anchors, wings):
+    mesh = character(pairs=pairs, wings=wings)
     layout = mounted.detect(mesh)
     mesh.meta = {"mounted": layout}
     np.testing.assert_array_equal(layout.rider[mesh.vertex_bias - 1], [True, False, True, False])
-    full, mount, rider = rows(mesh, layout)
+    full, mount, rider = rows(mesh, layout, anchors=anchors, wings=wings)
     pred = stages.select_candidate([rider, full, mount], mesh)
-    assert pred.quality["regional_legs"] == 4 and "merge_rider" in pred.quality["repairs"]
+    assert pred.quality["regional_legs"] == 2 * len(pairs)
+    assert pred.quality["regional_wings"] == 2 * wings
+    assert "merge_rider" in pred.quality["repairs"]
     asset = pred.asset
     validate(asset.joints, asset.parents, asset.joint_names)
     split = len(mount.joints)
@@ -95,7 +130,55 @@ def test_bad_local_prediction_can_only_fall_back_to_full(failure):
         stages.select_candidate([mount, rider], mesh)
 
 
-def test_mounted_detection_requires_separate_straddling_body_and_four_feet():
+@pytest.mark.parametrize("pairs", [(0,), (-.32, .32)])
+@pytest.mark.parametrize("split", [.02, .12, .26])
+def test_each_leg_counts_once_even_when_its_toes_join_high_up(pairs, split):
+    layout = mounted.detect(character(pairs=pairs, split=split))
+    np.testing.assert_allclose(layout.feet, mounted.detect(character(pairs=pairs)).feet, atol=1e-6)
+
+
+@pytest.mark.parametrize("pairs", [(0,), (-.32, .32)])
+@pytest.mark.parametrize("toe_height", [.04, .06, .22])
+def test_detached_ground_pieces_do_not_count_as_legs(pairs, toe_height):
+    layout = mounted.detect(character(pairs=pairs, toe_height=toe_height))
+    np.testing.assert_allclose(layout.feet, mounted.detect(character(pairs=pairs)).feet)
+
+
+@pytest.mark.parametrize("floor", [.21, 0., -.6])
+def test_leg_length_and_slope_do_not_depend_on_the_riders_height(floor):
+    mesh = character()
+    v = mesh.vertices
+    soles = v[:, 2] == 0
+    v[soles, 2] = floor
+    v[soles, 1] += .08
+    layout = mounted.detect(mesh)
+    np.testing.assert_allclose(layout.feet[:, 1], [-.24, -.24, .4, .4], atol=1e-6)
+    np.testing.assert_allclose(layout.feet[:, 2], floor)
+
+
+def test_ground_contact_and_a_mirrored_partner_are_both_required():
+    mesh = character()
+    v = mesh.vertices
+    v[(v[:, 0] < 0) & (v[:, 2] == 0), 2] = .15
+    assert mounted.detect(mesh) is None
+    mesh = character()
+    v = mesh.vertices
+    v[(v[:, 0] < 0) & (v[:, 2] == 0), 1] += .15
+    assert mounted.detect(mesh) is None
+    mesh = character()
+    v = mesh.vertices
+    v[np.isclose(v[:, 2], .4), 2] = .15
+    assert mounted.detect(mesh) is None
+
+
+def test_legs_can_end_flush_with_the_belly():
+    mesh = character()
+    mesh.vertices[mesh.vertices[:, 2] == .4, 2] = .34
+    mesh.vertices = mesh.vertices * 3 + np.array([0, 0, -2], np.float32)
+    assert len(mounted.detect(mesh).feet) == 4
+
+
+def test_mounted_detection_requires_separate_straddling_body_and_support():
     mesh = character()
     mesh.vertices = mesh.vertices * 3 + [4, -3, 1]
     assert mounted.detect(mesh) is not None
@@ -107,6 +190,32 @@ def test_mounted_detection_requires_separate_straddling_body_and_four_feet():
     mesh = character()
     mesh.vertices[mesh.vertices[:, 1] < 0, 2] += .15
     assert mounted.detect(mesh) is None
+    assert mounted.detect(character(pairs=())) is None
+
+
+@pytest.mark.parametrize("wings", [False, True])
+def test_missing_bilateral_branch_rejects_the_composite(wings):
+    mesh = character(pairs=(0,), wings=wings)
+    layout = mounted.detect(mesh)
+    mesh.meta = {"mounted": layout}
+    full, mount, rider = rows(mesh, layout, anchors=(1,), wings=wings)
+    # Withdraw one leg or one wing while keeping the other pair intact.
+    mount.joints[-3:] = mount.joints[1]
+    pred = stages.select_candidate([full, mount, rider], mesh)
+    assert pred.index == 0 and pred.binding_parts is None
+
+
+def test_nearest_midline_decoration_cannot_become_the_seat():
+    mesh = character()
+    layout = mounted.detect(mesh)
+    mesh.meta = {"mounted": layout}
+    full, mount, rider = rows(mesh, layout)
+    _, origin, scale = next(layout.views(mesh))
+    mount.joints = np.vstack((mount.joints, ([0, 0, .58] - origin) / scale))
+    mount.parents = np.append(mount.parents, 1)
+    mount.joint_names.append("decoration")
+    pred = stages.select_candidate([full, mount, rider], mesh)
+    assert pred.binding_parts and pred.asset.parents[pred.binding_parts[0].asset.J] == 1
 
 
 @pytest.mark.parametrize("count", [1, 2, 3, 4])

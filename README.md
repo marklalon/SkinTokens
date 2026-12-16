@@ -137,11 +137,25 @@ of a short shin. Overlapping terminal tail chains can be reduced to one
 weights on the lateral limbs. Severe stretch triggers a comparison with
 another complete rig from the same batch when available.
 
-The server reports `quality.regional_legs` on detected meshes. A value of
-four requires four matched legs and bilateral extension past the crop.
+For this crop, `quality.regional_legs` reaches four when all legs match
+and the skeleton extends past both sides of the crop.
 If no complete skeleton is available, check `incomplete_regional_coverage`
 in the warnings. Slots 0 and 1 keep single-view inference. For detected
 meshes, the offline CLI runs one skeleton batch per requested output.
+
+With three or more batch slots, a separate rider and mount are checked
+first. The detector groups whole mesh instances around an upright rider
+and checks contact with the back between two hanging legs. It traces
+connected leg surfaces from the ground to the underside of the mount
+below the seat. Toes that join in this gap count as one foot. It can use
+paired feet, spread wings, or both. A mount's crest or wings may extend
+above the rider. One full view is kept for fallback, one row samples the
+mount, and the remaining rows sample the rider. The two parts are bound
+independently and joined at a central ancestor of the matched limbs.
+For a `merge_rider` result, `quality.regional_legs` and
+`quality.regional_wings` count matched foot and wing targets. A flying
+mount can have two matched wings and zero standing feet. A rider and
+mount fused into one mesh instance cannot use this split.
 
 Each verified independent wing panel takes weights only from its own
 branch. The assignment includes both layers of a double-sided membrane and
